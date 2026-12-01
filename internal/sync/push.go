@@ -94,12 +94,11 @@ func (w *Worker) setState(uid, state string) {
 // reject marks a refused object and records the issue; at is when central refused it
 // (its answer's Date; "" for an object blocked before sending).
 func (w *Worker) reject(e *store.OutboxEntry, it *tracker.Item, errorReports []tracker.ErrorReport, message, at string) {
-	w.setState(it.UID, store.SyncRejected)
 	if errorReports == nil {
 		errorReports = []tracker.ErrorReport{}
 	}
 	b, _ := json.Marshal(map[string]any{"message": message, "errorReports": errorReports})
-	if err := w.H.Store.AddIssue(e.Seq, it.UID, it.Kind, e.UserID, b, at); err != nil {
+	if err := w.H.Store.RejectObject(e.Seq, it.UID, it.Kind, e.UserID, b, at); err != nil {
 		slog.Error("add issue", "err", err)
 	}
 	slog.Warn("object rejected", "uid", it.UID, "kind", it.Kind, "seq", e.Seq, "reason", tracker.OutgoingMessage(message, errorReports))

@@ -176,26 +176,43 @@ func (s *Store) AddIssue(seq int64, uid, kind string, userID int64, errJSON []by
 	}
 	// Through Tx: a write outside the store's write lock waits in SQLite's busy
 	// handler, which gave up with "database is locked" on a busy Pi (review R-46).
+	return s.Tx(context.Background(), func(tx *sql.Tx) error { return s.addIssue(tx, seq, uid, kind, userID, errJSON, at) })
+}
+
+// RejectObject marks a refused object rejected and records its issue in one
+// transaction, so that a crash cannot leave a rejected object without the issue that
+// lets it close (AddIssue for the rest).
+func (s *Store) RejectObject(seq int64, uid, kind string, userID int64, errJSON []byte, at string) error {
+	if at == "" {
+		at = Now()
+	}
 	return s.Tx(context.Background(), func(tx *sql.Tx) error {
-		// Refused again after a resend: the issue it already has stands, once.
-		var n int
-		tx.QueryRow(`SELECT count(*) FROM issues WHERE outbox_seq=? AND object_uid=?`, seq, uid).Scan(&n)
-		if n > 0 {
-			return nil
-		}
-		res, err := tx.Exec(`INSERT INTO issues(outbox_seq, object_uid, kind, user_id, error_enc, created_at) VALUES(?,?,?,?,?,?)`,
-			seq, uid, kind, userID, []byte{}, at)
-		if err != nil {
+		if err := s.SetSyncState(tx, uid, SyncRejected); err != nil {
 			return err
 		}
-		id, _ := res.LastInsertId()
-		ct, err := s.Seal(fmt.Sprintf("issue:%d", id), errJSON)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(`UPDATE issues SET error_enc=? WHERE id=?`, ct, id)
-		return err
+		return s.addIssue(tx, seq, uid, kind, userID, errJSON, at)
 	})
+}
+
+func (s *Store) addIssue(tx *sql.Tx, seq int64, uid, kind string, userID int64, errJSON []byte, at string) error {
+	// Refused again after a resend: the issue it already has stands, once.
+	var n int
+	tx.QueryRow(`SELECT count(*) FROM issues WHERE outbox_seq=? AND object_uid=?`, seq, uid).Scan(&n)
+	if n > 0 {
+		return nil
+	}
+	res, err := tx.Exec(`INSERT INTO issues(outbox_seq, object_uid, kind, user_id, error_enc, created_at) VALUES(?,?,?,?,?,?)`,
+		seq, uid, kind, userID, []byte{}, at)
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	ct, err := s.Seal(fmt.Sprintf("issue:%d", id), errJSON)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE issues SET error_enc=? WHERE id=?`, ct, id)
+	return err
 }
 
 func (s *Store) Issues(onlyUnreported bool, limit int) ([]*Issue, error) {
