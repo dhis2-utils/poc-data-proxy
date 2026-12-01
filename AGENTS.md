@@ -29,3 +29,17 @@ Reviews (`docs/reviews/`) and the full adversarial plan with its results (`docs/
 - Behaviour that central decides is checked against DHIS2 with `go run ./cmd/hubtest run -profile <synthetic|sierra-leone|laos> -version 42` (docs/TESTING.md).
 - Performance claims come with numbers from `internal/perf` or `perf/pi.sh` (docs/PERFORMANCE.md).
 - A data migration that touches existing rows (a new index, a rewritten column) is timed at the `hc4-5y` size before committing: `HUB_PERF_MIGRATION=4600000 go test ./internal/store -run TestMigrationOnFullStore`, with the new migration in place of the test's. Migrations sort through encrypted temporary files on disk, not SQLite's 4 GB of memory; a hub that cannot migrate stays on its old release (docs/OPERATIONS.md, "Upgrades").
+
+## Agent skills
+
+### Issue tracker
+
+Open work is tracked in `docs/PENDING.md`, not GitHub Issues. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default triage states, written as a tag at the start of a `PENDING.md` item. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` at the root, decisions in `docs/design/`. See `docs/agents/domain.md`.
