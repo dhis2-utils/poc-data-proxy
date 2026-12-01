@@ -36,16 +36,22 @@ func (h *Hub) ReplaceDiscarded(userID int64, payload tracker.M, discarded map[st
 // replaces the hub's refused copies of those objects: central took a newer version
 // from this save, and the refusal closes. A superseded refusal stays open: it waits
 // for a hub manager (changedSinceRefused). Their refused children
-// (an enrollment and events that waited for a refused person) are sent again, as a
-// retry from the Facility Hub app sends them.
+// (an enrollment and events that waited for a refused person, and relationships with
+// either at one end) are sent again, as a retry from the Facility Hub app sends them.
 func (h *Hub) UpsertSaved(userID int64, payload tracker.M, persisted map[string]bool) ([]string, error) {
 	// The payload is the client's: what the hub owns stays the hub's (review R-02).
 	tracker.StripHubOwned(payload, h.CentralTime(time.Now()))
 	var kids []string
 	for uid, ok := range persisted {
 		if o := h.Index.Get(uid); ok && o != nil && o.SyncState == store.SyncRejected {
-			for _, k := range slices.Concat(h.Index.EnrollmentsOf(uid), h.Index.EventsOfTE(uid), h.Index.EventsOf(uid)) {
-				if k.SyncState == store.SyncRejected && !persisted[k.UID] {
+			// A relationship is blocked by either of its ends (push.go, parents), so
+			// those of the object and of its children wait for it too.
+			under := slices.Concat(h.Index.EnrollmentsOf(uid), h.Index.EventsOfTE(uid), h.Index.EventsOf(uid))
+			for _, end := range append([]*tracker.Obj{o}, under...) {
+				under = append(under, h.Index.RelationshipsOf(end.UID)...)
+			}
+			for _, k := range under {
+				if k.SyncState == store.SyncRejected && !persisted[k.UID] && !slices.Contains(kids, k.UID) {
 					kids = append(kids, k.UID)
 				}
 			}
