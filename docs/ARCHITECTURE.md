@@ -245,7 +245,7 @@ The future-date check (F4) uses the hub's clock in central's time zone and answe
 
 Android Capture sends its device time with each record (`createdAtClient`, `updatedAtClient`). The hub's page lists users whose device ran more than half an hour ahead of central's clock at their latest upload, and the heartbeat counts them (`clientClocksAhead`). Capture web sends no device time, so the warning covers Android only.
 
-Each import becomes one outbox entry (`PersistImport`). It holds the sealed payload, its author, and `depends_on_seq`: the latest pending entry with any object this one refers to or updates. Until it is pushed, a pending local version wins over central's.
+Each import becomes one outbox entry (`core.ImportOffline`). It holds the sealed payload, its author, and `depends_on_seq`: the latest pending entry with any object this one refers to or updates. Until it is pushed, a pending local version wins over central's.
 
 ### Notes
 

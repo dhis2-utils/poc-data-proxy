@@ -132,8 +132,10 @@ type Hub struct {
 	// localWrites is held shared by every write to the store that only the hub holds
 	// (offline imports, reserved values handed out) and exclusively to freeze them.
 	localWrites sync.RWMutex
-	unlockMu    sync.Mutex // one Unlock at a time
-	hosts       hostCache
+	// trackerWrite is held by one offline tracker write at a time (writeTracker).
+	trackerWrite sync.Mutex
+	unlockMu     sync.Mutex // one Unlock at a time
+	hosts        hostCache
 	// userMu guards userLocks: one lock per user for registration work that must not
 	// run twice at once (S1: EnsurePAT from concurrent logins of one user).
 	userMu    sync.Mutex
@@ -169,6 +171,25 @@ func (h *Hub) BeginLocalWrite() bool {
 }
 
 func (h *Hub) EndLocalWrite() { h.localWrites.RUnlock() }
+
+// ErrUpgrading: a local write refused while an upgrade copies the store.
+var ErrUpgrading = errors.New("the hub is upgrading")
+
+// writeTracker runs fn as an offline write of tracker data (an import or a note): as a
+// local write, and one at a time from the read of the stored records to the write of
+// their new versions. Two imports of one new UID would otherwise both validate as
+// creates, and unique values or enrol-once checks pass for both (review R-33); a note
+// and an import of one record would each write it without the other's change
+// (TestNoteAndImportOfOneEventAtOnce).
+func (h *Hub) writeTracker(fn func() error) error {
+	if !h.BeginLocalWrite() {
+		return ErrUpgrading
+	}
+	defer h.EndLocalWrite()
+	h.trackerWrite.Lock()
+	defer h.trackerWrite.Unlock()
+	return fn()
+}
 
 // FreezeLocalWrites waits for local writes in flight and refuses new ones until
 // ThawLocalWrites.

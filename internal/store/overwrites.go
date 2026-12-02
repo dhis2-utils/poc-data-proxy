@@ -13,7 +13,7 @@ import (
 // one, and counts the saves central had changed since. Nothing is held back.
 //
 // To remove the count: delete this file and sync/overwrites.go, their call sites
-// (tracker.Importer's Bases, core.PersistImport, sync.pushEntry, sync.Status, the
+// (tracker.Importer's Bases, core.ImportOffline, sync.pushEntry, sync.Status, the
 // "overwrites" key in core.RefreshCatalog), the Facility Hub app's rows, and add a
 // migration that drops outbox_base.
 
