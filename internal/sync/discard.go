@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/dhis2/facility-hub/internal/central"
+	"github.com/dhis2/facility-hub/internal/refusal"
 	"github.com/dhis2/facility-hub/internal/store"
 	"github.com/dhis2/facility-hub/internal/tracker"
 )
@@ -34,15 +35,12 @@ const discardAction = "discard"
 // A superseded save (central's version changed after the refusal) keeps the copy it
 // has, which is central's. It returns why some saves were not discarded ("" when all
 // were).
-func (w *Worker) discard(ctx context.Context, issues []*store.Issue) (string, error) {
+func (w *Worker) discard(ctx context.Context, issues []*refusal.Refusal) (string, error) {
 	h := w.H
-	var seqs []int64
 	author := map[string]int64{} // by object: the author of its newest refusal
 	for _, is := range issues {  // newest first
-		if is.Kind == store.OutboxAggregate || is.Kind == store.OutboxNote {
-			seqs = append(seqs, is.OutboxSeq)
-		} else if _, ok := author[is.ObjectUID]; !ok {
-			author[is.ObjectUID] = is.UserID
+		if _, ok := author[is.Object]; !ok && !is.Edit() {
+			author[is.Object] = is.User
 		}
 	}
 	var why []string
@@ -97,7 +95,7 @@ func (w *Worker) discard(ctx context.Context, issues []*store.Issue) (string, er
 			done = append(done, o.UID)
 		}
 	}
-	if _, err := h.Store.DiscardOutbox(done, seqs); err != nil {
+	if err := h.Refusals.Discarded(done, issues); err != nil {
 		return "", err
 	}
 	return strings.Join(why, "; "), nil
@@ -142,12 +140,13 @@ var goneCodes = []string{"E1082", "E1113", "E1114", "E4017"}
 // close, here and in facility-hub-issues.
 func (w *Worker) closeMoot(ctx context.Context) error {
 	h := w.H
-	open, err := w.openRefusals()
+	open, err := h.Refusals.Open()
 	if err != nil {
 		return err
 	}
-	moot := open.with(func(is *store.Issue, g refusalGroup) bool {
-		return is.Kind != store.OutboxAggregate && slices.ContainsFunc(goneCodes, func(c string) bool { return g.codes[c] })
+	moot := open.With(func(is *refusal.Refusal) bool {
+		codes := is.Why.Codes()
+		return is.Kind != store.OutboxAggregate && slices.ContainsFunc(goneCodes, func(c string) bool { return codes[c] })
 	})
 	if len(moot) == 0 {
 		return nil
@@ -155,9 +154,9 @@ func (w *Worker) closeMoot(ctx context.Context) error {
 	byAuthor := map[int64][]*tracker.Obj{}
 	seen := map[string]bool{}
 	for _, is := range moot { // newest first: an object goes with its newest refusal's author
-		if o := h.Index.Get(is.ObjectUID); o != nil && (o.SyncState == store.SyncRejected || o.SyncState == store.SyncSuperseded) && !seen[o.UID] {
+		if o := h.Index.Get(is.Object); o != nil && (o.SyncState == store.SyncRejected || o.SyncState == store.SyncSuperseded) && !seen[o.UID] {
 			seen[o.UID] = true
-			byAuthor[is.UserID] = append(byAuthor[is.UserID], o)
+			byAuthor[is.User] = append(byAuthor[is.User], o)
 		}
 	}
 	var done []string
@@ -170,7 +169,7 @@ func (w *Worker) closeMoot(ctx context.Context) error {
 			slog.Info("refused change closed: deleted on central", "uid", o.UID, "kind", o.Kind, "user", a)
 		}
 	}
-	if _, err := h.Store.DiscardOutbox(done, nil); err != nil {
+	if err := h.Refusals.Discarded(done, nil); err != nil {
 		return err
 	}
 	return w.clearResolvedIssues(ctx)

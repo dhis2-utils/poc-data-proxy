@@ -22,6 +22,7 @@ For people changing the code. How to change it (keep the structure, guards, chec
 | `internal/aggregateapi` | The Aggregate Data Entry app's data endpoints, online and offline |
 | `internal/proxy` | Pass-through with a per-user GET cache (spec 5.1) |
 | `internal/sync` | Outbox push, issue reporting, pull, reserved value pool, heartbeat (spec 11) |
+| `internal/refusal` | Refused and blocked changes (GLOSSARY.md): what blocks what, when an issue closes, what is sent again; the only code that reads or writes issues |
 | `internal/ui` | `/hub/status`, setup flow, admin page (spec 6.2, 12) |
 | `internal/hubaccount` | The hub's own account: the sealed box it arrives in, the account and move codes, the approval steps (the reference the app matches) |
 | `internal/stick` | The USB stick: setup code, the copy a new disk is restored from (docs/RECOVERY.md) |

@@ -25,6 +25,7 @@ func TestWritesTakeTheWriteLock(t *testing.T) {
 	rv := []ReservedValue{{Attribute: "a", Value: json.RawMessage(`{"value":"1"}`)}}
 	for name, write := range map[string]func() error{
 		"issue":   func() error { return s.AddIssue(1, "uid", KindEvent, 1, []byte(`{}`), "") },
+		"reject":  func() error { return s.RejectObject(2, "uid", KindEvent, 1, []byte(`{}`), "") },
 		"add rv":  func() error { return s.AddReservedValues("a", rv) },
 		"take rv": func() error { _, err := s.TakeReservedValues("a", 1, "2026-01-01"); return err },
 	} {

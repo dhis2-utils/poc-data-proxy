@@ -20,6 +20,7 @@ import (
 	"github.com/dhis2/facility-hub/internal/config"
 	"github.com/dhis2/facility-hub/internal/diskfree"
 	"github.com/dhis2/facility-hub/internal/hubcrypto"
+	"github.com/dhis2/facility-hub/internal/refusal"
 	"github.com/dhis2/facility-hub/internal/store"
 	"github.com/dhis2/facility-hub/internal/tracker"
 )
@@ -102,6 +103,7 @@ type Hub struct {
 	Version   string
 	Store     *store.Store
 	Index     *tracker.Index
+	Refusals  *refusal.Refusals
 	Monitor   *central.Monitor
 	Central   *central.Client
 	Sessions  *Sessions
@@ -296,6 +298,7 @@ func New(cfg config.Config, version string, st *store.Store) *Hub {
 		aggAccess: map[int64]*aggregate.Access{},
 		SyncNow:   make(chan struct{}, 1)}
 	h.Sessions.Idle, h.Sessions.Max = cfg.SessionIdle, cfg.SessionMax
+	h.Refusals = refusal.New(st, h.Index, h.centralZone)
 	base := st.Meta(MetaCentralURL)
 	if base == "" {
 		base = cfg.CentralURL

@@ -1,20 +1,20 @@
 package sync
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/dhis2/facility-hub/internal/aggregate"
 	"github.com/dhis2/facility-hub/internal/central"
 	"github.com/dhis2/facility-hub/internal/core"
+	"github.com/dhis2/facility-hub/internal/refusal"
 	"github.com/dhis2/facility-hub/internal/store"
 	"github.com/dhis2/facility-hub/internal/tracker"
 )
@@ -91,30 +91,13 @@ func (w *Worker) setState(uid, state string) {
 	w.H.Store.SetSyncState(w.H.Store.DB(), uid, state)
 }
 
-// reject marks a refused object and records the issue; at is when central refused it
-// (its answer's Date; "" for an object blocked before sending).
-func (w *Worker) reject(e *store.OutboxEntry, it *tracker.Item, errorReports []tracker.ErrorReport, message, at string) {
-	w.setState(it.UID, store.SyncRejected)
-	if errorReports == nil {
-		errorReports = []tracker.ErrorReport{}
-	}
-	b, _ := json.Marshal(map[string]any{"message": message, "errorReports": errorReports})
-	if err := w.H.Store.AddIssue(e.Seq, it.UID, it.Kind, e.UserID, b, at); err != nil {
+// reject records a refused or blocked object (refusal.Refuse); at is when central
+// refused it (its answer's Date; "" for an object blocked before sending).
+func (w *Worker) reject(e *store.OutboxEntry, it *tracker.Item, why refusal.Reason, at string) {
+	if err := w.H.Refusals.Refuse(e.Seq, it, e.UserID, why, at); err != nil {
 		slog.Error("add issue", "err", err)
 	}
-	slog.Warn("object rejected", "uid", it.UID, "kind", it.Kind, "seq", e.Seq, "reason", tracker.OutgoingMessage(message, errorReports))
-}
-
-func parents(it *tracker.Item) []string {
-	switch it.Kind {
-	case store.KindEnrollment:
-		return []string{it.TE}
-	case store.KindEvent:
-		return []string{it.Enrollment}
-	case store.KindRelationship:
-		return []string{it.From.UID, it.To.UID}
-	}
-	return nil
+	slog.Warn("object rejected", "uid", it.UID, "kind", it.Kind, "seq", e.Seq, "reason", tracker.OutgoingMessage(why.Text(), why.Reports))
 }
 
 func (w *Worker) pushEntry(ctx context.Context, e *store.OutboxEntry) (pushResult, error) {
@@ -131,20 +114,9 @@ func (w *Worker) pushEntry(ctx context.Context, e *store.OutboxEntry) (pushResul
 		if o := h.Index.Get(it.UID); o != nil && o.SyncState == store.SyncSynced && e.Attempts > 0 {
 			continue // accepted when the entry was sent before (a retry of a partial entry)
 		}
-		var by string
-		for _, p := range parents(it) {
-			if blocked[p] {
-				by = p
-				break
-			}
-			if o := h.Index.Get(p); o != nil && o.SyncState == store.SyncRejected {
-				by = p
-				break
-			}
-		}
-		if by != "" {
+		if by := h.Refusals.BlockerOf(it, blocked); by != "" {
 			blocked[it.UID] = true
-			w.reject(e, it, nil, "blocked by "+by, "")
+			w.reject(e, it, refusal.Blocked(by), "")
 			continue
 		}
 		send = append(send, it)
@@ -159,11 +131,12 @@ func (w *Worker) pushEntry(ctx context.Context, e *store.OutboxEntry) (pushResul
 		// What the refused objects of this entry hold is blocked by them, as when
 		// central refuses: a resend of the refused ones sends it along.
 		for _, it := range send {
-			if p := slices.IndexFunc(parents(it), func(p string) bool { return blocked[p] }); p >= 0 {
-				w.reject(e, it, nil, "blocked by "+parents(it)[p], "")
+			ps := refusal.Parents(it)
+			if p := slices.IndexFunc(ps, func(p string) bool { return blocked[p] }); p >= 0 {
+				w.reject(e, it, refusal.Blocked(ps[p]), "")
 			} else {
-				w.reject(e, it, []tracker.ErrorReport{{ErrorCode: tracker.NoLoginCode, Message: tracker.NoLoginMessage,
-					TrackerType: tracker.TrackerType(it.Kind), UID: it.UID}}, tracker.NoLoginMessage, "")
+				w.reject(e, it, refusal.Reason{Message: tracker.NoLoginMessage, Reports: []tracker.ErrorReport{{ErrorCode: tracker.NoLoginCode,
+					Message: tracker.NoLoginMessage, TrackerType: tracker.TrackerType(it.Kind), UID: it.UID}}}, "")
 			}
 			blocked[it.UID] = true
 		}
@@ -228,7 +201,7 @@ func (w *Worker) pushEntry(ctx context.Context, e *store.OutboxEntry) (pushResul
 		}
 		msg := (&central.HTTPError{Status: resp.StatusCode, Body: rb}).Error()
 		for _, it := range send {
-			w.reject(e, it, nil, msg, refusedAt)
+			w.reject(e, it, refusal.Reason{Message: msg}, refusedAt)
 		}
 		return pushResult{}, h.Store.FinishOutbox(e.Seq, store.OutboxRejected, perr.Error())
 	}
@@ -245,18 +218,18 @@ func (w *Worker) pushEntry(ctx context.Context, e *store.OutboxEntry) (pushResul
 			continue
 		}
 		bad++
-		msg := "not persisted by central"
-		if len(errsByUID[it.UID]) > 0 {
-			msg = errsByUID[it.UID][0].Message
+		why := refusal.Reason{Message: "not persisted by central", Reports: errsByUID[it.UID]}
+		if len(why.Reports) > 0 {
+			why.Message = why.Reports[0].Message
 		} else {
-			for _, p := range parents(it) {
+			for _, p := range refusal.Parents(it) {
 				if len(errsByUID[p]) > 0 || (!persisted[p] && slices.ContainsFunc(send, func(x *tracker.Item) bool { return x.UID == p })) {
-					msg = "blocked by " + p
+					why = refusal.Blocked(p)
 					break
 				}
 			}
 		}
-		w.reject(e, it, errsByUID[it.UID], msg, refusedAt)
+		w.reject(e, it, why, refusedAt)
 	}
 	state := store.OutboxSynced
 	switch {
@@ -308,28 +281,27 @@ func flat(items []*tracker.Item) tracker.M {
 // Facility Hub app's hub page).
 func (w *Worker) ReportIssues(ctx context.Context) error {
 	h := w.H
-	issues, err := h.Store.Issues(true, 500)
+	issues, err := h.Refusals.Unreported(500)
 	if err != nil {
 		return err
 	}
 	slices.Reverse(issues) // oldest first
 	for _, is := range issues {
 		var userUID, username string
-		if u, _ := h.Store.UserByID(is.UserID); u != nil {
+		if u, _ := h.Store.UserByID(is.User); u != nil {
 			userUID, username = u.UserUID, u.Username
 		}
-		var stored struct {
-			Message      string                `json:"message"`
-			ErrorReports []tracker.ErrorReport `json:"errorReports"`
+		reports := is.Why.Reports
+		if reports == nil {
+			reports = []tracker.ErrorReport{}
 		}
-		json.Unmarshal(is.Error, &stored)
-		errBody := map[string]any{"message": tracker.OutgoingMessage(stored.Message, stored.ErrorReports),
-			"errorReports": tracker.OutgoingReports(stored.ErrorReports, w.sentValues(is))}
-		payload := map[string]any{"hub_id": h.HubID(), "facility": h.Facility(), "user": userUID, "username": username, "objectUid": is.ObjectUID,
-			"kind": is.Kind, "outboxSeq": is.OutboxSeq, "error": errBody, "createdAt": is.CreatedAt}
+		errBody := map[string]any{"message": tracker.OutgoingMessage(is.Why.Text(), reports),
+			"errorReports": tracker.OutgoingReports(reports, w.sentValues(is))}
+		payload := map[string]any{"hub_id": h.HubID(), "facility": h.Facility(), "user": userUID, "username": username, "objectUid": is.Object,
+			"kind": is.Kind, "outboxSeq": is.OutboxSeq, "error": errBody, "createdAt": is.At}
 		// An enrollment's or event's person ("" for an event programme's event): the app's
 		// link to the record in Capture needs it to tell the two kinds of event apart.
-		o, _ := h.Store.GetObject(is.ObjectUID)
+		o, _ := h.Store.GetObject(is.Object)
 		if o != nil && (is.Kind == store.KindEnrollment || is.Kind == store.KindEvent) {
 			payload["trackedEntity"] = o.TE
 		}
@@ -347,7 +319,7 @@ func (w *Worker) ReportIssues(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("report issue %d: %w", is.ID, err)
 		}
-		h.Store.MarkIssueReported(is.ID)
+		h.Refusals.Reported(is.ID)
 	}
 	return w.clearResolvedIssues(ctx)
 }
@@ -358,19 +330,20 @@ func (w *Worker) ReportIssues(ctx context.Context) error {
 // usable (docs/FINDINGS.md, dataStore measured).
 func (w *Worker) clearResolvedIssues(ctx context.Context) error {
 	h := w.H
-	ids, reported, err := h.Store.ResolvedIssues()
+	closed, err := h.Refusals.Closed()
 	if err != nil {
 		return err
 	}
-	for i, id := range ids {
-		if reported[i] {
+	for _, c := range closed {
+		id := c.ID
+		if c.Reported {
 			key := fmt.Sprintf("%s-%d", h.HubID(), id)
 			err := h.Central.JSON(ctx, "DELETE", "/api/dataStore/facility-hub-issues/"+key, nil, h.HubAuth(), nil)
 			if err != nil && central.Status(err) != http.StatusNotFound {
 				return fmt.Errorf("clear resolved issue %d: %w", id, err)
 			}
 		}
-		if err := h.Store.DeleteIssue(id); err != nil {
+		if err := h.Refusals.Drop(id); err != nil {
 			return err
 		}
 	}
@@ -380,18 +353,15 @@ func (w *Worker) clearResolvedIssues(ctx context.Context) error {
 // sentValues are the values the hub sent with an issue's object, for masking central's
 // messages: an aggregate edit's, or a tracker object's with its person's and
 // enrollment's, which central may quote too.
-func (w *Worker) sentValues(is *store.Issue) []string {
+func (w *Worker) sentValues(is *refusal.Refusal) []string {
 	if is.Kind == store.OutboxAggregate {
 		// Only what was entered: the edit's identifiers are metadata.
-		var stored struct {
-			Edit struct {
-				Value, Comment *string
-				By             string
-			} `json:"edit"`
+		var ed aggregate.Edit
+		if is.Why.Edit != nil {
+			ed = *is.Why.Edit
 		}
-		json.Unmarshal(is.Error, &stored)
-		m := tracker.M{"by": stored.Edit.By}
-		for k, v := range map[string]*string{"value": stored.Edit.Value, "comment": stored.Edit.Comment} {
+		m := tracker.M{"by": ed.By}
+		for k, v := range map[string]*string{"value": ed.Value, "comment": ed.Comment} {
 			if v != nil {
 				m[k] = *v
 			}
@@ -399,7 +369,7 @@ func (w *Worker) sentValues(is *store.Issue) []string {
 		return tracker.SentValues(m)
 	}
 	var payloads []tracker.M
-	uids := []string{is.ObjectUID}
+	uids := []string{is.Object}
 	for i := 0; i < len(uids); i++ {
 		o, err := w.H.Store.GetObject(uids[i])
 		if err != nil || o == nil {
@@ -421,96 +391,6 @@ func (w *Worker) sentValues(is *store.Issue) []string {
 }
 
 // --- resending refusals (the Facility Hub app's retry instructions) ---------------
-
-// issueGroup returns what a refusal is grouped by, in the heartbeat and for retries:
-// the object's programme and central's error codes ("none" when it was blocked by an
-// earlier refusal, or central gave no report), and the object that blocked it.
-func issueGroup(h *core.Hub, is *store.Issue) (program string, codes map[string]bool, blockedBy string, superseded bool) {
-	var e struct {
-		Message string `json:"message"`
-		Reports []struct {
-			ErrorCode string `json:"errorCode"`
-		} `json:"errorReports"`
-	}
-	json.Unmarshal(is.Error, &e)
-	if o := h.Index.Get(is.ObjectUID); o != nil {
-		program, superseded = o.Program, o.SyncState == store.SyncSuperseded
-	}
-	codes = map[string]bool{}
-	for _, r := range e.Reports {
-		codes[cmp.Or(r.ErrorCode, "none")] = true
-	}
-	if len(codes) == 0 {
-		codes["none"] = true
-	}
-	blockedBy, _ = strings.CutPrefix(e.Message, "blocked by ")
-	if blockedBy == e.Message {
-		blockedBy = ""
-	}
-	return program, codes, blockedBy, superseded
-}
-
-// refusalGroup is what an open issue is grouped by (issueGroup).
-type refusalGroup struct {
-	program string
-	codes   map[string]bool
-}
-
-// refusals are the hub's open issues, with what each is grouped by and what each
-// blocked.
-type refusals struct {
-	issues  []*store.Issue
-	groups  map[int64]refusalGroup
-	blocked map[string][]*store.Issue // by the object that blocked them
-}
-
-func (w *Worker) openRefusals() (*refusals, error) {
-	h := w.H
-	issues, err := h.Store.UnresolvedIssues(100000)
-	if err != nil {
-		return nil, err
-	}
-	r := &refusals{issues: issues, groups: map[int64]refusalGroup{}, blocked: map[string][]*store.Issue{}}
-	for _, is := range issues {
-		program, codes, by, _ := issueGroup(h, is)
-		if by != "" {
-			r.blocked[by] = append(r.blocked[by], is)
-		} else if o := h.Index.Get(is.ObjectUID); codes["E5000"] && o != nil {
-			// Central's "cannot be created because <parent> ... could not be created".
-			for _, p := range []string{o.TE, o.Enrollment} {
-				if p != "" && p != o.UID {
-					r.blocked[p] = append(r.blocked[p], is)
-				}
-			}
-		}
-		r.groups[is.ID] = refusalGroup{program, codes}
-	}
-	return r, nil
-}
-
-// with returns the open issues pick chooses, with what they blocked, newest first.
-func (r *refusals) with(pick func(*store.Issue, refusalGroup) bool) []*store.Issue {
-	sel := map[int64]bool{}
-	var queue []string
-	for _, is := range r.issues {
-		if pick(is, r.groups[is.ID]) {
-			sel[is.ID] = true
-			queue = append(queue, is.ObjectUID)
-		}
-	}
-	seen := map[string]bool{}
-	for ; len(queue) > 0; queue = queue[1:] {
-		if seen[queue[0]] {
-			continue
-		}
-		seen[queue[0]] = true
-		for _, is := range r.blocked[queue[0]] {
-			sel[is.ID] = true
-			queue = append(queue, is.ObjectUID)
-		}
-	}
-	return slices.DeleteFunc(slices.Clone(r.issues), func(is *store.Issue) bool { return !sel[is.ID] })
-}
 
 // retry is a resend instruction from the Facility Hub app (facility-hub-admin/retries).
 // User, if given, is the hub user to send the saves as instead of their authors.
@@ -592,20 +472,20 @@ func (w *Worker) applyRetries(ctx context.Context) error {
 		}
 	}
 	if len(todo) > 0 {
-		open, err := w.openRefusals()
+		open, err := h.Refusals.Open()
 		if err != nil {
 			return err
 		}
 		// picked: the open issues an instruction names, with what they blocked. A group
 		// takes only saves refused before it was asked (review R-30a): a later refusal
 		// was not what the manager looked at.
-		picked := func(r retry) []*store.Issue {
+		picked := func(r retry) []*refusal.Refusal {
 			at, _ := time.Parse(time.RFC3339Nano, r.At)
-			return open.with(func(is *store.Issue, g refusalGroup) bool {
+			return open.With(func(is *refusal.Refusal) bool {
 				if r.Issue != "" {
 					return r.Issue == fmt.Sprintf("%s-%d", h.HubID(), is.ID)
 				}
-				return is.Kind == r.Kind && g.program == r.Program && g.codes[r.Code] && store.ParseTime(is.CreatedAt).Before(at)
+				return is.Kind == r.Kind && is.Program == r.Program && is.Why.Codes()[r.Code] && store.ParseTime(is.At).Before(at)
 			})
 		}
 		reassigned := false
@@ -649,7 +529,7 @@ func (w *Worker) applyRetries(ctx context.Context) error {
 					continue
 				}
 			}
-			uids, seqs := map[string]bool{}, map[int64]bool{}
+			var resend []*refusal.Refusal
 			for _, is := range picked(r) {
 				if is.Kind == store.OutboxAggregate && w.aggregateReplaced(is) {
 					// A later change of the cell reached central: sending this edit
@@ -657,14 +537,14 @@ func (w *Worker) applyRetries(ctx context.Context) error {
 					h.Store.FinishOutbox(is.OutboxSeq, store.OutboxSynced, "replaced by a later change")
 					continue
 				}
-				uids[is.ObjectUID], seqs[is.OutboxSeq] = true, true
+				resend = append(resend, is)
 			}
-			n, err := h.Store.Requeue(slices.Collect(maps.Keys(uids)), slices.Collect(maps.Keys(seqs)), as)
+			n, err := h.Refusals.Resend(resend, as)
 			if err != nil {
 				return err
 			}
 			reassigned = reassigned || (as != 0 && n > 0)
-			slog.Info("retry from the Facility Hub app", "id", r.ID, "as", r.User, "objects", len(uids), "entries", n)
+			slog.Info("retry from the Facility Hub app", "id", r.ID, "as", r.User, "changes", len(resend), "entries", n)
 		}
 		if reassigned {
 			// Saves sent as another user get central's answer to that user: their old

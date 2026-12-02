@@ -35,27 +35,29 @@ func (h *Hub) ReplaceDiscarded(userID int64, payload tracker.M, discarded map[st
 // UpsertSaved stores what central persisted of a save sent through the hub online. It
 // replaces the hub's refused copies of those objects: central took a newer version
 // from this save, and the refusal closes. A superseded refusal stays open: it waits
-// for a hub manager (changedSinceRefused). Their refused children
-// (an enrollment and events that waited for a refused person) are sent again, as a
-// retry from the Facility Hub app sends them.
+// for a hub manager (refusal.Supersedes). Their refused children
+// (an enrollment and events that waited for a refused person, and relationships with
+// either at one end) are sent again, as a retry from the Facility Hub app sends them.
 func (h *Hub) UpsertSaved(userID int64, payload tracker.M, persisted map[string]bool) ([]string, error) {
 	// The payload is the client's: what the hub owns stays the hub's (review R-02).
 	tracker.StripHubOwned(payload, h.CentralTime(time.Now()))
-	var kids []string
-	for uid, ok := range persisted {
-		if o := h.Index.Get(uid); ok && o != nil && o.SyncState == store.SyncRejected {
-			for _, k := range slices.Concat(h.Index.EnrollmentsOf(uid), h.Index.EventsOfTE(uid), h.Index.EventsOf(uid)) {
-				if k.SyncState == store.SyncRejected && !persisted[k.UID] {
-					kids = append(kids, k.UID)
-				}
-			}
-		}
-	}
+	waiting := h.Refusals.Waiting(persistedOnly(persisted))
 	uids, err := h.upsertCentral(userID, payload, false, persisted)
-	if n, _ := h.Store.Requeue(kids, nil, 0); n > 0 {
+	if n, _ := h.Refusals.Release(waiting); n > 0 {
 		h.TriggerSync()
 	}
 	return uids, err
+}
+
+// persistedOnly are the objects central persisted, of those a save sent.
+func persistedOnly(persisted map[string]bool) map[string]bool {
+	out := map[string]bool{}
+	for uid, ok := range persisted {
+		if ok {
+			out[uid] = true
+		}
+	}
+	return out
 }
 
 func (h *Hub) upsertCentral(userID int64, payload tracker.M, forceFacility bool, discarded map[string]bool) ([]string, error) {
@@ -194,7 +196,7 @@ func (h *Hub) upsertCentral(userID int64, payload tracker.M, forceFacility bool,
 		}
 		if old != nil {
 			if old.SyncState == store.SyncPending || (old.SyncState == store.SyncRejected && !discarded[old.UID] &&
-				!h.changedSinceRefused(old.UID, it.Data)) {
+				!h.Refusals.Supersedes(old.UID, it.Data)) {
 				// Local version wins until pushed; only record that central showed it.
 				objs = append(objs, &tracker.Obj{UID: old.UID, Kind: "visibility-only", Slot: old.Slot})
 				batch[it.UID] = old
@@ -299,7 +301,7 @@ func (h *Hub) upsertCentral(userID int64, payload tracker.M, forceFacility bool,
 		}
 		for _, uid := range supersede {
 			if batch[uid].Kind != "visibility-only" {
-				if err := h.Store.ReportIssuesAgain(tx, uid); err != nil {
+				if err := h.Refusals.ReportAgain(tx, uid); err != nil {
 					return err
 				}
 			}
@@ -596,23 +598,4 @@ func (h *Hub) referenced(uid string, get func(string) *tracker.Obj) bool {
 		}
 	}
 	return false
-}
-
-// changedSinceRefused reports whether central's version of an object the hub holds as
-// refused changed after central refused the hub's: someone fixed or changed it on
-// central, and the hub's copy takes central's version. The refusal stays open as
-// superseded: the change may be unrelated, and the refused values, kept in the outbox
-// entry, wait for a hub manager to resend or discard them (docs/FINDINGS.md, "Refused
-// changes"). One second of margin: the refusal time comes from central's Date header,
-// in whole seconds.
-func (h *Hub) changedSinceRefused(uid string, data tracker.M) bool {
-	at, err := time.Parse(time.RFC3339Nano, h.Store.RefusedAt(uid))
-	if err != nil {
-		return false
-	}
-	upd, err := time.ParseInLocation(tracker.DHIS2Layout, tracker.Str(data, "updatedAt"), h.centralZone())
-	if err != nil {
-		return false
-	}
-	return upd.After(at.Add(time.Second))
 }

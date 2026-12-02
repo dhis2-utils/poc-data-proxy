@@ -48,7 +48,7 @@ func Status(h *core.Hub) map[string]any {
 		"rejected": h.Store.CountObjects(store.SyncRejected), "pendingOutbox": h.Store.CountOutbox(store.OutboxPending),
 		"oldestPending": h.Store.OldestPendingOutbox(), "stuckOutbox": h.StuckOutbox(),
 		"retired": h.Retired(), "superseded": h.Store.CountObjects(store.SyncSuperseded),
-		"issues": h.Store.CountIssues(), "diskFreeBytes": diskfree.Free(h.Cfg.DataDir), "lastUpgrade": upgrade,
+		"issues": h.Refusals.Count(), "diskFreeBytes": diskfree.Free(h.Cfg.DataDir), "lastUpgrade": upgrade,
 		"needsUpgrade": h.API() == nil && h.ServerVersion() != "", "time": time.Now().UTC().Format(time.RFC3339),
 		// Whose token the hub's housekeeping uses, so the Facility Hub app can list the
 		// hubs that depend on a user who is being disabled.
@@ -104,17 +104,16 @@ func generatedAttributes(h *core.Hub) []map[string]string {
 // read (and decrypted), so the cost follows what is stuck, not the hub's history.
 // It returns at most 100 groups, and how many there are.
 func refusedCounts(h *core.Hub) ([]map[string]any, int) {
-	issues, err := h.Store.UnresolvedIssues(100000)
-	if err != nil || len(issues) == 0 {
+	open, err := h.Refusals.Open()
+	if err != nil || len(open.All) == 0 {
 		return nil, 0
 	}
 	counts, superseded := map[[3]string]int{}, map[[3]string]int{}
-	for _, is := range issues {
-		program, codes, _, sup := issueGroup(h, is)
-		for c := range codes {
-			counts[[3]string{is.Kind, program, c}]++
-			if sup {
-				superseded[[3]string{is.Kind, program, c}]++
+	for _, is := range open.All {
+		for c := range is.Why.Codes() {
+			counts[[3]string{is.Kind, is.Program, c}]++
+			if is.Superseded {
+				superseded[[3]string{is.Kind, is.Program, c}]++
 			}
 		}
 	}
