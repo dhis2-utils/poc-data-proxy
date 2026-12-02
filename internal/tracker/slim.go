@@ -190,6 +190,9 @@ func (ix *Index) prefetch(v *Viewer, objs []*Obj, f *Fields) {
 				add(ix.relationshipsFor(v, o.UID))
 			}
 		case store.KindEnrollment:
+			if has(f, "attributes") {
+				add([]*Obj{ix.Get(o.TE)}) // newestAttributes compares the person's copy
+			}
 			if has(f, "events") {
 				add(ix.eventsFor(v, o.UID))
 			}

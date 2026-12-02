@@ -257,6 +257,11 @@ CREATE INDEX agg_forms_ds ON agg_forms(data_set, fetched_at);
 	// existing row is touched. Removing the count is one DROP TABLE in a migration.
 	`CREATE TABLE outbox_base(seq INTEGER NOT NULL, uid TEXT NOT NULL, kind TEXT NOT NULL, updated_at TEXT NOT NULL,
   PRIMARY KEY(seq, uid));`,
+	// 9: the person's updatedAt in the last fetch for each pull scope, so a program's
+	// pull fetches a person again when another program's pull already stored the
+	// person's newer updatedAt (FINDINGS #60). A new column with a constant default:
+	// existing rows are not rewritten; an empty value keeps the old rule.
+	`ALTER TABLE te_scopes ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';`,
 }
 
 // DataPath is the data file that belongs to the key file at path.

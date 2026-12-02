@@ -86,11 +86,13 @@ func (c *Central) getTE(w http.ResponseWriter, r *http.Request, u *User, uid str
 		return
 	}
 	te := deepCopy(o)
+	te["attributes"] = attributesFor(o, program, true)
 	var enrs []any
-	if program == Program {
+	if isTrackerProgram(program) {
 		for _, eu := range c.order {
-			if e := c.objects[eu]; c.kinds[eu] == "enrollment" && e["trackedEntity"] == uid {
+			if e := c.objects[eu]; c.kinds[eu] == "enrollment" && e["trackedEntity"] == uid && e["program"] == program {
 				en := deepCopy(e)
+				en["attributes"] = attributesFor(o, program, false)
 				var evs []any
 				for _, vu := range c.order {
 					if ev := c.objects[vu]; c.kinds[vu] == "event" && ev["enrollment"] == eu && canSeeEvent(u, ev) {
@@ -101,7 +103,7 @@ func (c *Central) getTE(w http.ResponseWriter, r *http.Request, u *User, uid str
 				enrs = append(enrs, en)
 			}
 		}
-		te["programOwners"] = []any{tracker.M{"orgUnit": c.owner(uid), "trackedEntity": uid, "program": Program}}
+		te["programOwners"] = []any{tracker.M{"orgUnit": c.owner(uid), "trackedEntity": uid, "program": program}}
 	}
 	te["enrollments"] = orEmpty(enrs)
 	te["relationships"] = []any{}

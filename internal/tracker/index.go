@@ -31,7 +31,7 @@ type Index struct {
 	slotMu   sync.Mutex
 	nextSlot uint32              // last slot handed out
 	pending  map[string]uint32   // slots handed out to objects not yet stored
-	scopes   map[string][]string // tracked entity -> pull scopes fetched in full (store.TEScopes)
+	scopes   map[string][]store.TEScope // tracked entity -> pull scopes fetched in full (store.TEScopes)
 	store    *store.Store
 	payloads payloadCache  // decoded payloads, by version (payloads.go)
 	pages    pagePositions // where each user's last page of a query ended (pagepos.go)
@@ -39,30 +39,27 @@ type Index struct {
 
 // NewStoreIndex is the index of a hub's store.
 func NewStoreIndex(s *store.Store) *Index {
-	return &Index{vis: map[int64]bitmap{}, pending: map[string]uint32{}, scopes: map[string][]string{}, store: s}
-}
-
-// HasScope reports whether the tracked entity was fetched in full for this pull scope.
-func (ix *Index) HasScope(te, scope string) bool {
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	return slices.Contains(ix.scopes[te], scope)
+	return &Index{vis: map[int64]bitmap{}, pending: map[string]uint32{}, scopes: map[string][]store.TEScope{}, store: s}
 }
 
 // Scopes returns the pull scopes the tracked entity was fetched in full for.
-func (ix *Index) Scopes(te string) []string {
+func (ix *Index) Scopes(te string) []store.TEScope {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 	return slices.Clone(ix.scopes[te])
 }
 
-// AddScopes records that these tracked entities were fetched in full for scope.
-func (ix *Index) AddScopes(tes []string, scope string) {
+// AddScopes records that these tracked entities (uid -> updatedAt in the answer) were
+// fetched in full for scope.
+func (ix *Index) AddScopes(tes map[string]string, scope string) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	for _, te := range tes {
-		if !slices.Contains(ix.scopes[te], scope) {
-			ix.scopes[te] = append(ix.scopes[te], scope)
+	for te, upd := range tes {
+		i := slices.IndexFunc(ix.scopes[te], func(s store.TEScope) bool { return s.Scope == scope })
+		if i < 0 {
+			ix.scopes[te] = append(ix.scopes[te], store.TEScope{Scope: scope, UpdatedAt: upd})
+		} else {
+			ix.scopes[te][i].UpdatedAt = upd
 		}
 	}
 }
@@ -99,7 +96,7 @@ func (ix *Index) Clear() {
 	ix.visMu.Lock()
 	ix.slotMu.Lock()
 	ix.mu.Lock()
-	ix.vis, ix.pending, ix.scopes = map[int64]bitmap{}, map[string]uint32{}, map[string][]string{}
+	ix.vis, ix.pending, ix.scopes = map[int64]bitmap{}, map[string]uint32{}, map[string][]store.TEScope{}
 	ix.nextSlot = 0
 	ix.mu.Unlock()
 	ix.slotMu.Unlock()

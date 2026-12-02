@@ -43,7 +43,7 @@ func TestOnlineReadDropsValuesClearedOnCentral(t *testing.T) {
 	cleared["events"].([]any)[0].(map[string]any)["dataValues"] = []any{} // as central answers after a clear
 	onCentral(cleared)
 	onCentral(map[string]any{"trackedEntities": []any{map[string]any{"trackedEntity": "OrTe0000001", "trackedEntityType": fc.TET,
-		"orgUnit": fc.Facility, "attributes": []any{map[string]any{"attribute": fc.AttrFirstName, "value": "Olga"}}}}})
+		"orgUnit": fc.Facility, "attributes": []any{map[string]any{"attribute": fc.AttrNationalI, "value": nil}}}}}) // a null value clears it
 
 	// The nurse opens the record online, then the next pull runs.
 	a.json("GET", "/api/tracker/events/OrEv0000001?fields=*", nil, 200)
