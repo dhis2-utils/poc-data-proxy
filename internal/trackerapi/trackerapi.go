@@ -6,6 +6,7 @@ package trackerapi
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -31,7 +32,6 @@ type API struct {
 	Auth  *auth.Auth
 	Proxy *proxy.Proxy
 
-	importMu sync.Mutex // offline imports, validation to storage
 	jobsMu   sync.Mutex
 	jobs     map[string]*job // offline async imports, kept in memory
 	// onlineJobs holds payloads of async imports passed to central, until the client
@@ -348,22 +348,12 @@ func (a *API) serveLocal(w http.ResponseWriter, r *http.Request, sess *core.Sess
 			a.H.NeedsConnection(w, "the hub holds no token for this user; changes need a connection")
 			return
 		}
-		if !a.H.BeginLocalWrite() {
-			a.H.UpgradingError(w)
-			return
-		}
-		defer a.H.EndLocalWrite()
 		a.importLocal(w, r, sess, v, body)
 	case r.Method == http.MethodPost && noteRe.MatchString(r.URL.Path):
 		if _, err := a.H.UpstreamAuth(sess.UserID); err != nil {
 			a.H.NeedsConnection(w, "the hub holds no token for this user; changes need a connection")
 			return
 		}
-		if !a.H.BeginLocalWrite() {
-			a.H.UpgradingError(w)
-			return
-		}
-		defer a.H.EndLocalWrite()
 		m := noteRe.FindStringSubmatch(r.URL.Path)
 		a.serveNote(w, sess, v, m[1], m[2], body)
 	case r.Method == http.MethodGet && coll == "jobs":
@@ -446,13 +436,11 @@ func (a *API) importLocal(w http.ResponseWriter, r *http.Request, sess *core.Ses
 			keep.Set(k, "true")
 		}
 	}
-	// One import at a time from validation to storage: two imports of one new UID
-	// would both validate as creates, and unique values or enrol-once checks pass
-	// for both (review R-33).
-	a.importMu.Lock()
-	out := im.Import(payload)
-	seq, err := a.H.PersistImport(sess.UserID, out, keep.Encode())
-	a.importMu.Unlock()
+	out, seq, err := a.H.ImportOffline(sess.UserID, im, payload, keep.Encode())
+	if errors.Is(err, core.ErrUpgrading) {
+		a.H.UpgradingError(w)
+		return
+	}
 	if err != nil {
 		slog.Error("persist offline import", "err", err)
 		a.H.SaveFailed(w, "could not store import: "+err.Error())

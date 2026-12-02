@@ -337,11 +337,24 @@ func listOf(v any) []tracker.M {
 	return out
 }
 
-// PersistImport writes accepted offline objects and one outbox entry (spec 10.2
-// steps 3-4). The entry depends on the latest pending entry that holds any object it
-// references or updates.
-// params are the client's import flags to send along on push (store.OutboxEntry.Params).
-func (h *Hub) PersistImport(userID int64, out *tracker.ImportOutcome, params string) (int64, error) {
+// ImportOffline validates payload with im and writes what it accepts, with one outbox
+// entry (spec 10.2 steps 3-4), as one offline tracker write (writeTracker). params are
+// the client's import flags to send along on push (store.OutboxEntry.Params). It
+// returns ErrUpgrading while an upgrade copies the store.
+func (h *Hub) ImportOffline(userID int64, im *tracker.Importer, payload tracker.M, params string) (*tracker.ImportOutcome, int64, error) {
+	var out *tracker.ImportOutcome
+	var seq int64
+	err := h.writeTracker(func() (err error) {
+		out = im.Import(payload)
+		seq, err = h.persistImport(userID, out, params)
+		return err
+	})
+	return out, seq, err
+}
+
+// persistImport writes the accepted objects and the outbox entry. The entry depends on
+// the latest pending entry that holds any object it references or updates.
+func (h *Hub) persistImport(userID int64, out *tracker.ImportOutcome, params string) (int64, error) {
 	if len(out.Accepted) == 0 {
 		return 0, nil
 	}

@@ -2,13 +2,12 @@ package trackerapi
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/dhis2/facility-hub/internal/core"
-	"github.com/dhis2/facility-hub/internal/store"
 	"github.com/dhis2/facility-hub/internal/tracker"
 )
 
@@ -33,28 +32,25 @@ func (a *API) serveNote(w http.ResponseWriter, sess *core.Session, v *tracker.Vi
 		a.H.WebError(w, 400, "Note value is required.", "")
 		return
 	}
-	kind := map[string]string{"events": store.KindEvent, "enrollments": store.KindEnrollment}[collection]
-	o, aerr := a.H.Index.NoteTarget(v, kind, uid)
-	if aerr != nil {
-		a.H.WebError(w, aerr.Status, aerr.Message, aerr.Code)
-		return
-	}
 	if in.Note == "" {
 		in.Note = tracker.NewUID()
 	} else if !tracker.ValidUID(in.Note) {
 		a.H.WebError(w, 400, "Invalid note UID: "+in.Note, "")
 		return
 	}
-	notes, _ := a.H.Index.Full(o)["notes"].([]any)
-	if slices.ContainsFunc(notes, func(n any) bool { m, _ := n.(tracker.M); return tracker.Str(m, "note") == in.Note }) {
-		a.H.WebError(w, 400, "Note `"+in.Note+"` already exists.", "E1003")
-		return
-	}
 	u, _ := a.H.Store.UserByID(sess.UserID)
 	note := tracker.M{"note": in.Note, "value": in.Value, "storedAt": tracker.DHIS2Time(a.H.CentralNow()),
 		"storedBy": u.Username, "createdBy": tracker.M{"uid": u.UserUID, "username": u.Username}}
-	if _, err := a.H.PersistNote(sess.UserID, o, collection, note); err != nil {
-		a.H.WebError(w, 500, err.Error(), "")
+	if err := a.H.AddNote(sess.UserID, v, collection, uid, note); err != nil {
+		var aerr *tracker.APIError
+		switch {
+		case errors.Is(err, core.ErrUpgrading):
+			a.H.UpgradingError(w)
+		case errors.As(err, &aerr):
+			a.H.WebError(w, aerr.Status, aerr.Message, aerr.Code)
+		default:
+			a.H.WebError(w, 500, err.Error(), "")
+		}
 		return
 	}
 	core.WriteJSON(w, 200, tracker.M{"note": in.Note, "value": in.Value})
