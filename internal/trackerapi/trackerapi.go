@@ -32,8 +32,8 @@ type API struct {
 	Auth  *auth.Auth
 	Proxy *proxy.Proxy
 
-	jobsMu   sync.Mutex
-	jobs     map[string]*job // offline async imports, kept in memory
+	jobsMu sync.Mutex
+	jobs   map[string]*job // offline async imports, kept in memory
 	// onlineJobs holds payloads of async imports passed to central, until the client
 	// fetches the job report; the hub then stores what central persisted.
 	onlineJobs map[string]onlineJob
@@ -158,7 +158,7 @@ func (a *API) learn(sess *core.Session, r *http.Request, body []byte, res *proxy
 		if coll == "relationships" && uid == "" {
 			payload = tracker.M{"relationships": payload["relationships"]}
 		}
-		if _, err := a.H.UpsertCentral(sess.UserID, payload, false); err != nil {
+		if _, err := a.H.StoreCentral(sess.UserID, payload, core.Answer{From: core.Read, Program: r.URL.Query().Get("program")}); err != nil {
 			slog.Warn("store online read", "err", err)
 		}
 	case r.Method == http.MethodPost && strings.TrimSuffix(r.URL.Path, "/") == "/api/tracker" &&
@@ -213,12 +213,9 @@ func (a *API) storePersisted(userID int64, body []byte, status int, report []byt
 	}
 	a.H.NoteClientClock(userID, payload)
 	fillAssigned(payload, persisted)
-	uids, err := a.H.UpsertSaved(userID, filterPayload(payload, persisted), persisted)
-	if err != nil {
+	if _, err := a.H.StoreCentral(userID, filterPayload(payload, persisted), core.Answer{From: core.Saved, Objects: persisted}); err != nil {
 		slog.Warn("store online write", "err", err)
-		return
 	}
-	a.H.ShareByRules(uids)
 }
 
 // fillAssigned gives an object the client sent without a UID the one central assigned

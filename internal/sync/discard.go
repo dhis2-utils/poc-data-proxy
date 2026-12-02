@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/dhis2/facility-hub/internal/central"
+	"github.com/dhis2/facility-hub/internal/core"
 	"github.com/dhis2/facility-hub/internal/refusal"
 	"github.com/dhis2/facility-hub/internal/store"
 	"github.com/dhis2/facility-hub/internal/tracker"
@@ -123,7 +124,7 @@ func (w *Worker) replaceRefused(author int64, objs []*tracker.Obj, have map[stri
 		replaced[o.UID] = true
 		items = append(items, &tracker.Item{Kind: o.Kind, UID: o.UID, Data: data})
 	}
-	_, err := h.ReplaceDiscarded(author, flat(items), replaced)
+	_, err := h.StoreCentral(author, flat(items), core.Answer{From: core.Discarded, Objects: replaced})
 	return err
 }
 

@@ -416,7 +416,7 @@ func m2Seed(t *testing.T, e *tk.Env, r *netRun, n int, pg string) (old int) {
 // (core.PassThrough), and the nurse could not read her own record: the push leaves
 // it a local object (readable by its rules), but the first pull to fetch it after the
 // push (here the admin's, listed before hers) stores it as central's, visible to that
-// puller only (core.UpsertCentral), and no bit was ever set for its author. Until her
+// puller only (core.StoreCentral), and no bit was ever set for its author. Until her
 // own pull in the same cycle lists it, she is refused her own record. Fixed: the pull
 // shares such objects by the hub's rules (core.upsertCentral; e2e
 // TestM2AuthorKeepsOwnRecordsAfterPush).

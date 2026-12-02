@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/dhis2/facility-hub/internal/compat"
+	"github.com/dhis2/facility-hub/internal/core"
 	"github.com/dhis2/facility-hub/internal/tracker"
 )
 
@@ -37,7 +38,7 @@ func (w *Worker) pullEvents(ctx context.Context, api compat.API, g []*puller, fa
 			keep[i] = ev
 		}
 		if len(keep) > 0 {
-			uids, err := h.UpsertCentral(rep.u.ID, tracker.M{"events": keep}, true)
+			uids, err := h.StoreCentral(rep.u.ID, tracker.M{"events": keep}, core.Answer{From: core.Pulled, Program: program})
 			if err != nil {
 				return "", total, err
 			}

@@ -451,7 +451,7 @@ func (w *Worker) fetchStale(ctx context.Context, api compat.API, auth central.Au
 		for i, te := range items {
 			anyItems[i] = te
 		}
-		if _, err := h.UpsertCentral(userID, tracker.M{"trackedEntities": anyItems}, true); err != nil {
+		if _, err := h.StoreCentral(userID, tracker.M{"trackedEntities": anyItems}, core.Answer{From: core.Pulled, Program: program}); err != nil {
 			return err
 		}
 		if err := h.RecordScopes(batch, program); err != nil {
