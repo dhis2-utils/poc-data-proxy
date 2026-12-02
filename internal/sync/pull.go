@@ -333,7 +333,7 @@ func (w *Worker) pullProgram(ctx context.Context, api compat.API, auth central.A
 	facility, program string, list func(page int) string, seen map[uint32]bool) (string, int, error) {
 	h := w.H
 	maxUpdated, total := "", 0
-	covered := w.scopeCovers(program)
+	fetched := w.scopeFetched(program)
 	cutoff, windowed := w.window(program)
 	stale := &staleSet{}
 	var current []uint32
@@ -357,7 +357,10 @@ func (w *Worker) pullProgram(ctx context.Context, api compat.API, auth central.A
 		}
 		for i, te := range items {
 			uid := tracker.Str(te, "trackedEntity")
-			isStale := !covered(uid)
+			// Fetched for this scope at the updatedAt central lists now: another scope's
+			// fetch may have stored the person's newer updatedAt, without this
+			// program's attributes (FINDINGS #60).
+			isStale := !fetched(uid, tracker.Str(te, "updatedAt"))
 			var listed []string
 			var slots []uint32
 			underStub := stubsUnchanged(flat[i], held, cutoff, windowed)
@@ -454,7 +457,18 @@ func (w *Worker) fetchStale(ctx context.Context, api compat.API, auth central.Au
 		if _, err := h.StoreCentral(userID, tracker.M{"trackedEntities": anyItems}, core.Answer{From: core.Pulled, Program: program}); err != nil {
 			return err
 		}
-		if err := h.RecordScopes(batch, program); err != nil {
+		// Those not in the answer are recorded too, without a time, as before: they
+		// are fetched again only when what is held of them differs from the listing.
+		answered := make(map[string]string, len(batch))
+		for _, te := range batch {
+			answered[te] = ""
+		}
+		for _, te := range items {
+			if uid := tracker.Str(te, "trackedEntity"); uid != "" {
+				answered[uid] = tracker.Str(te, "updatedAt")
+			}
+		}
+		if err := h.RecordScopes(answered, program); err != nil {
 			return err
 		}
 	}
@@ -471,23 +485,25 @@ func (w *Worker) fetchStale(ctx context.Context, api compat.API, auth central.Au
 	return nil
 }
 
-// scopeCovers tells whether a tracked entity was fetched in full for scope. A type
-// scope ("tet:<type>") is also covered by a fetch through any program of that type:
+// scopeFetched tells whether a tracked entity that central lists with updatedAt was
+// fetched in full for scope at that updatedAt. A fetch from before the hub kept the
+// time counts as current: the held copies' times decide, as they did. A type scope
+// ("tet:<type>") is also covered by a fetch through any program of that type:
 // central answers a program fetch with the same person fields, the type's attributes
 // and relationships, plus that program's attributes and enrollments. Without this,
 // the type pull fetched everyone already fetched through a program a second time.
-func (w *Worker) scopeCovers(scope string) func(te string) bool {
+func (w *Worker) scopeFetched(scope string) func(te, updatedAt string) bool {
 	tet, isType := strings.CutPrefix(scope, "tet:")
 	cat := w.H.Catalog()
-	return func(te string) bool {
-		if !isType || cat == nil {
-			return w.H.Index.HasScope(te, scope)
-		}
+	return func(te, updatedAt string) bool {
 		for _, s := range w.H.Index.Scopes(te) {
-			if s == scope {
-				return true
+			covers := s.Scope == scope
+			if isType && cat != nil {
+				if p := cat.Programs[s.Scope]; p != nil && p.TET == tet {
+					covers = true
+				}
 			}
-			if p := cat.Programs[s]; p != nil && p.TET == tet {
+			if covers && (s.UpdatedAt == "" || s.UpdatedAt == updatedAt) {
 				return true
 			}
 		}

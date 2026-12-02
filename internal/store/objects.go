@@ -85,7 +85,8 @@ ON CONFLICT(uid) DO UPDATE SET kind=excluded.kind, te_uid=excluded.te_uid, enrol
 	sqlSetSyncState  = `UPDATE objects SET sync_state=? WHERE uid=?`
 	sqlPutVisibility = `INSERT INTO visibility_bits(user_id, chunk, bits) VALUES(?,?,?)
 ON CONFLICT(user_id, chunk) DO UPDATE SET bits=excluded.bits`
-	sqlAddTEScope = `INSERT OR IGNORE INTO te_scopes(te_uid, scope) VALUES(?,?)`
+	sqlAddTEScope = `INSERT INTO te_scopes(te_uid, scope, updated_at) VALUES(?,?,?)
+ ON CONFLICT(te_uid, scope) DO UPDATE SET updated_at = excluded.updated_at`
 )
 
 var writeStatements = []string{sqlPutObject, sqlTECreated, sqlDeleteAttrs, sqlInsertAttr, sqlSetSyncState, sqlPutVisibility, sqlAddTEScope}
@@ -462,28 +463,41 @@ func (s *Store) PutVisibilityChunk(q Execer, user, chunk int64, bits []byte) err
 	return err
 }
 
-// TEScopes returns, per tracked entity, the pull scopes (a program, or "tet:<type>")
-// it was fetched in full for: central shows a program's attributes only when asked
-// with that program.
-func (s *Store) TEScopes() (map[string][]string, error) {
-	rows, err := s.DB().Query(`SELECT te_uid, scope FROM te_scopes`)
+// TEScope is a pull scope (a program, or "tet:<type>") a tracked entity was fetched in
+// full for: central shows a program's attributes only when asked with that program.
+// UpdatedAt is the person's updatedAt in that fetch's answer; empty for a fetch
+// before it was kept.
+type TEScope struct {
+	Scope, UpdatedAt string
+}
+
+// TEScopes returns, per tracked entity, the pull scopes it was fetched in full for.
+func (s *Store) TEScopes() (map[string][]TEScope, error) {
+	rows, err := s.DB().Query(`SELECT te_uid, scope, updated_at FROM te_scopes`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[string][]string{}
+	out := map[string][]TEScope{}
+	scopes := map[string]string{} // one string per scope, not per row
 	for rows.Next() {
-		var te, scope string
-		if err := rows.Scan(&te, &scope); err != nil {
+		var te, scope, upd string
+		if err := rows.Scan(&te, &scope, &upd); err != nil {
 			return nil, err
 		}
-		out[te] = append(out[te], scope)
+		if s, ok := scopes[scope]; ok {
+			scope = s
+		} else {
+			scopes[scope] = scope
+		}
+		out[te] = append(out[te], TEScope{scope, upd})
 	}
 	return out, rows.Err()
 }
 
-func (s *Store) AddTEScope(q Execer, te, scope string) error {
-	_, err := s.exec(q, sqlAddTEScope, te, scope)
+// AddTEScope records that te was fetched in full for scope, with updatedAt.
+func (s *Store) AddTEScope(q Execer, te, scope, updatedAt string) error {
+	_, err := s.exec(q, sqlAddTEScope, te, scope, updatedAt)
 	return err
 }
 

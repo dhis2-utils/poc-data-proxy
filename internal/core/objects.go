@@ -571,11 +571,12 @@ func (h *Hub) coveredAttributes(it *tracker.Item, a Answer, items []*tracker.Ite
 	return out
 }
 
-// RecordScopes notes that these tracked entities were fetched in full for scope.
-func (h *Hub) RecordScopes(tes []string, scope string) error {
+// RecordScopes notes that these tracked entities (uid -> their updatedAt in central's
+// answer) were fetched in full for scope.
+func (h *Hub) RecordScopes(tes map[string]string, scope string) error {
 	err := h.Store.Tx(context.Background(), func(tx *sql.Tx) error {
-		for _, te := range tes {
-			if err := h.Store.AddTEScope(tx, te, scope); err != nil {
+		for te, upd := range tes {
+			if err := h.Store.AddTEScope(tx, te, scope, upd); err != nil {
 				return err
 			}
 		}
