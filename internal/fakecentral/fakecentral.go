@@ -337,6 +337,17 @@ func (c *Central) DataStoreValue(ns, key string) map[string]any {
 	return v
 }
 
+// SetDataStoreValue writes a dataStore entry as an administrator would on central,
+// under the lock the hub's requests to the fake take.
+func (c *Central) SetDataStoreValue(ns, key string, value json.RawMessage) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.DataStore[ns] == nil {
+		c.DataStore[ns] = map[string]json.RawMessage{}
+	}
+	c.DataStore[ns][key] = value
+}
+
 func (c *Central) appFile(path string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()

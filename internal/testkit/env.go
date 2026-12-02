@@ -516,10 +516,7 @@ func (e *Env) PutSigned(kind, obj string) {
 	}
 	if e.Fake != nil {
 		ns, key, _ := strings.Cut(kind, "/")
-		if e.Fake.DataStore[ns] == nil {
-			e.Fake.DataStore[ns] = map[string]json.RawMessage{}
-		}
-		e.Fake.DataStore[ns][key] = b
+		e.Fake.SetDataStoreValue(ns, key, b)
 		return
 	}
 	path := "/api/dataStore/" + kind

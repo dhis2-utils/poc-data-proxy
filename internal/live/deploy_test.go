@@ -39,10 +39,7 @@ func dataStoreValue(t *testing.T, e *tk.Env, ns, key string) map[string]any {
 func putDataStore(t *testing.T, e *tk.Env, ns, key, value string) {
 	t.Helper()
 	if e.Fake != nil {
-		if e.Fake.DataStore[ns] == nil {
-			e.Fake.DataStore[ns] = map[string]json.RawMessage{}
-		}
-		e.Fake.DataStore[ns][key] = json.RawMessage(value)
+		e.Fake.SetDataStoreValue(ns, key, json.RawMessage(value))
 		return
 	}
 	path := "/api/dataStore/" + ns + "/" + key

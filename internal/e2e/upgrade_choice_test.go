@@ -75,7 +75,7 @@ func (rs *releaseSource) requested() []string {
 }
 
 func (e *env) choose(choice string) {
-	e.central.DataStore["facility-hub-admin"] = map[string]json.RawMessage{"release": json.RawMessage(choice)}
+	e.central.SetDataStoreValue("facility-hub-admin", "release", json.RawMessage(choice))
 }
 
 func upgradeEnv(t *testing.T) (*env, *releaseSource) {
