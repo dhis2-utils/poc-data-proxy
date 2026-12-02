@@ -449,18 +449,53 @@ func scopeAttributes(v *Viewer, tet, program string, attrs []any) []any {
 	return out
 }
 
+// newestAttributes returns the attribute values of o, a tracked entity or an
+// enrollment, each taken from the newest copy that holds it: o itself, the tracked
+// entity of an enrollment, or the enrollments given with a tracked entity. Clients
+// send an attribute under the person or under an enrollment, and the hub keeps both
+// copies as they came. A copy with a change central has not yet taken (waiting in
+// the outbox, or refused) is newest; otherwise the later updatedAt. The caller still
+// limits the result to the attributes the request shows.
+func (ix *Index) newestAttributes(v *Viewer, o *Obj, enrs []*Obj) []any {
+	copies := []*Obj{o}
+	if o.Kind == store.KindEnrollment {
+		if te := ix.Get(o.TE); te != nil && ix.CanRead(v, te) {
+			copies = append(copies, te)
+		}
+	} else {
+		copies = append(copies, enrs...)
+	}
+	local := func(c *Obj) bool { return c.SyncState == store.SyncPending || c.SyncState == store.SyncRejected }
+	// Oldest first, so that each later copy's values replace the earlier ones.
+	slices.SortStableFunc(copies, func(a, b *Obj) int {
+		if la, lb := local(a), local(b); la != lb {
+			if la {
+				return 1
+			}
+			return -1
+		}
+		return strings.Compare(a.UpdatedAt, b.UpdatedAt)
+	})
+	var out []any
+	for _, c := range copies {
+		out = mergeList(out, ix.fullFor(v, c)["attributes"], "attribute")
+	}
+	return out
+}
+
 func (ix *Index) RenderTE(v *Viewer, o *Obj, f *Fields, program string) M {
 	d := shallow(ix.fullFor(v, o))
-	if program != "" {
+	if _, ok := d["attributes"]; ok {
 		// Central lists the program's attributes on the tracked entity when program is
-		// given; clients often send them under the enrollment only.
+		// given; clients often send them under the enrollment only. Without a program
+		// the enrollments' copies count only for the type's attributes.
+		var enrs []*Obj
 		for _, e := range ix.enrollmentsFor(v, o.UID) {
-			if e.Program == program && ix.CanRead(v, e) {
-				d["attributes"] = mergeList(d["attributes"], ix.fullFor(v, e)["attributes"], "attribute")
+			if ix.CanRead(v, e) && (program == "" || e.Program == program) {
+				enrs = append(enrs, e)
 			}
 		}
-	}
-	if _, ok := d["attributes"]; ok {
+		d["attributes"] = ix.newestAttributes(v, o, enrs)
 		d["attributes"] = scopeAttributes(v, o.TET, program, anyList(d["attributes"]))
 	}
 	enrs := ix.visible(v, ix.enrollmentsFor(v, o.UID))
@@ -501,7 +536,25 @@ func (ix *Index) RenderEnrollment(v *Viewer, o *Obj, f *Fields) M {
 		if te := ix.Get(o.TE); te != nil {
 			tet = te.TET
 		}
-		d["attributes"] = filterAttributes(v, tet, d["attributes"])
+		// The tracked entity's copy counts only for the enrollment's program's
+		// attributes: central shows those on an enrollment.
+		keep := map[string]bool{}
+		for _, a := range anyList(d["attributes"]) {
+			m, _ := a.(M)
+			keep[Str(m, "attribute")] = true
+		}
+		if v.Catalog != nil {
+			if p := v.Catalog.Programs[o.Program]; p != nil {
+				for _, a := range p.Attributes {
+					keep[a.ID] = true
+				}
+			}
+		}
+		attrs := slices.DeleteFunc(ix.newestAttributes(v, o, nil), func(a any) bool {
+			m, _ := a.(M)
+			return !keep[Str(m, "attribute")]
+		})
+		d["attributes"] = filterAttributes(v, tet, attrs)
 	} else {
 		delete(d, "attributes")
 	}
