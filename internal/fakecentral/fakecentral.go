@@ -41,6 +41,11 @@ const (
 	AttrNationalI = "AuPLng5hLbE" // unique
 	AttrTBID      = "xs8A6tQJY0s" // generated, unique
 	RelType       = "RelTypTE001" // person to person, of TET; everyone reads and writes
+	// A second tracker program on the same person type: the national ID is shared with
+	// the TB program, the HIV ID is its own.
+	ProgramHIV    = "FakePrgHiv1"
+	StageHIV      = "FakeStHiv01"
+	AttrHIVID     = "FakeAtHiv01"
 	DefaultAOC    = "HllvX50cXC0"
 	SetupGroup    = "HubGrpSetup" // the hub owners group of the default accounts settings
 	AccountsGroup = "HubGrpAccts" // the hub accounts group of the default accounts settings
@@ -48,6 +53,61 @@ const (
 	Password      = "Hub-Test-2026!"
 	Version       = "2.42.6"
 )
+
+// tetAttributes are the person type's attributes, programAttributes each tracker
+// program's.
+var (
+	tetAttributes     = []string{AttrFirstName, AttrLastName}
+	programAttributes = map[string][]string{Program: {AttrNationalI, AttrTBID}, ProgramHIV: {AttrNationalI, AttrHIVID}}
+	programNames      = map[string]string{Program: "TB program", ProgramHIV: "HIV program"}
+	programStages     = map[string][]string{Program: {Stage1, Stage2, Stage3}, ProgramHIV: {StageHIV}}
+)
+
+func isTrackerProgram(p string) bool { _, ok := programAttributes[p]; return ok }
+
+// attributesFor are the values of te's attributes central shows: with typeToo the
+// person type's, and program's own when program is given. A person read without a
+// program carries the type's; read for a program, the program's too; an enrollment
+// carries its program's (checked on 2.42.7.1, 2 December 2026).
+func attributesFor(te tracker.M, program string, typeToo bool) []any {
+	show := map[string]bool{}
+	if typeToo {
+		for _, a := range tetAttributes {
+			show[a] = true
+		}
+	}
+	for _, a := range programAttributes[program] {
+		show[a] = true
+	}
+	var out []any
+	for _, a := range anyList(te["attributes"]) {
+		if m, ok := a.(tracker.M); ok && show[tracker.Str(m, "attribute")] {
+			out = append(out, deepCopy(m))
+		}
+	}
+	return orEmpty(out)
+}
+
+func anyList(v any) []any { l, _ := v.([]any); return l }
+
+// mergeAttributes applies attribute values sent in an import to those held, as central
+// does: a value sent replaces the held one, a null or empty value clears it, and those
+// not sent stay.
+func mergeAttributes(held, sent []any) []any {
+	out := slices.Clone(held)
+	for _, a := range sent {
+		m, ok := a.(tracker.M)
+		if !ok {
+			continue
+		}
+		id := tracker.Str(m, "attribute")
+		out = slices.DeleteFunc(out, func(x any) bool { xm, _ := x.(tracker.M); return tracker.Str(xm, "attribute") == id })
+		if v, ok := m["value"]; ok && v != nil && v != "" {
+			out = append(out, deepCopy(m))
+		}
+	}
+	return orEmpty(out)
+}
 
 type User struct {
 	UID, Username  string
@@ -138,7 +198,7 @@ type Central struct {
 	LimitReserved bool
 	ReserveLeft   int
 	down          atomic.Bool
-	Version        string
+	Version       string
 	// FutureEnrollmentDates and FutureIncidentDates are the TB program's
 	// selectEnrollmentDatesInFuture and selectIncidentDatesInFuture. False, as on a new
 	// program on central, refuses dates after central's today (E1020, E1021).
@@ -210,8 +270,8 @@ func (c *Central) ouPath(ou string) string {
 }
 
 func New() *Central {
-	all := map[string]bool{Stage1: true, Stage2: true, Stage3: true}
-	no3 := map[string]bool{Stage1: true, Stage2: true}
+	all := map[string]bool{Stage1: true, Stage2: true, Stage3: true, StageHIV: true}
+	no3 := map[string]bool{Stage1: true, Stage2: true, StageHIV: true}
 	c := &Central{
 		Users: map[string]*User{
 			"hub_admin":  {UID: "HubUsrAdmin", Username: "hub_admin", OrgUnits: []string{Facility}, Groups: []string{SetupGroup}, ProgramRead: true, ProgramWrite: true, StageRead: all, StageWrite: all},
@@ -296,6 +356,37 @@ func (c *Central) put(kind, uid string, m tracker.M) {
 	}
 	c.objects[uid] = m
 	c.kinds[uid] = kind
+}
+
+// Enrol enrols the stored person te in program at the facility, with events by stage,
+// as a user would on central.
+func (c *Central) Enrol(te, enr, program string, events map[string]string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ts := c.now()
+	c.put("enrollment", enr, tracker.M{"enrollment": enr, "trackedEntity": te, "program": program, "orgUnit": Facility, "status": "ACTIVE",
+		"enrolledAt": ts, "createdAt": ts, "updatedAt": ts})
+	for ev, stage := range events {
+		c.put("event", ev, tracker.M{"event": ev, "enrollment": enr, "trackedEntity": te, "program": program, "programStage": stage,
+			"orgUnit": Facility, "status": "ACTIVE", "occurredAt": ts, "createdAt": ts, "updatedAt": ts, "dataValues": []any{}})
+	}
+}
+
+// SetAttribute sets one attribute value of the person te on central, or clears it with
+// "", and updates the person's updatedAt, as an edit on central does.
+func (c *Central) SetAttribute(te, attr, value string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	o := c.objects[te]
+	if o == nil {
+		return
+	}
+	var v any = value
+	if value == "" {
+		v = nil
+	}
+	o["attributes"] = mergeAttributes(anyList(o["attributes"]), []any{tracker.M{"attribute": attr, "value": v}})
+	o["updatedAt"] = c.now()
 }
 
 // Object returns a stored object (copy) or nil.
@@ -637,7 +728,7 @@ func (c *Central) serve(w http.ResponseWriter, r *http.Request) {
 		since, err := time.Parse("2006-01-02T15:04:05.000", strings.TrimPrefix(r.URL.Query().Get("filter"), "lastUpdated:gt:"))
 		c.mu.Lock()
 		if err == nil && c.MetadataChangedAt.After(since) {
-			out["programs"] = []any{map[string]any{"id": Program}}
+			out["programs"] = []any{map[string]any{"id": Program}, map[string]any{"id": ProgramHIV}}
 		}
 		c.mu.Unlock()
 		writeJSON(w, 200, out)
@@ -733,8 +824,9 @@ func (c *Central) serve(w http.ResponseWriter, r *http.Request) {
 		end := map[string]any{"relationshipEntity": "TRACKED_ENTITY_INSTANCE", "trackedEntityType": map[string]any{"id": TET}}
 		writeJSON(w, 200, map[string]any{"relationshipTypes": []any{map[string]any{"id": RelType, "name": "Contact of",
 			"fromConstraint": end, "toConstraint": end, "access": dataPerm(true, true)}}})
-	case p == "/api/programs/"+Program:
-		writeJSON(w, 200, map[string]any{"id": Program, "name": "TB program"})
+	case strings.HasPrefix(p, "/api/programs/") && isTrackerProgram(strings.TrimPrefix(p, "/api/programs/")):
+		id := strings.TrimPrefix(p, "/api/programs/")
+		writeJSON(w, 200, map[string]any{"id": id, "name": programNames[id]})
 	case p == "/api/categoryOptionCombos":
 		writeJSON(w, 200, map[string]any{"categoryOptionCombos": []any{map[string]any{"id": DefaultAOC}}})
 	case p == "/api/organisationUnits/"+Facility:
@@ -920,18 +1012,21 @@ func (c *Central) programs(w http.ResponseWriter, r *http.Request, u *User) {
 		return map[string]any{"trackedEntityAttribute": map[string]any{"id": id, "generated": gen, "unique": uniq,
 			"pattern": map[bool]string{true: pattern}[gen]}}
 	}
-	var stages []any
-	for i, s := range []string{Stage1, Stage2, Stage3} {
-		stages = append(stages, map[string]any{"id": s, "sortOrder": i + 1, "repeatable": true, "access": dataPerm(u.StageRead[s], u.StageWrite[s])})
+	tetMeta := map[string]any{"id": TET, "access": dataPerm(!u.NoTETRead, !u.NoTETRead),
+		"trackedEntityTypeAttributes": []any{attr(AttrFirstName, false, false), attr(AttrLastName, false, false)}}
+	trackerProgram := func(id string, attrs []any) map[string]any {
+		var stages []any
+		for i, s := range programStages[id] {
+			stages = append(stages, map[string]any{"id": s, "sortOrder": i + 1, "repeatable": true, "access": dataPerm(u.StageRead[s], u.StageWrite[s])})
+		}
+		return map[string]any{"id": id, "name": programNames[id], "programType": "WITH_REGISTRATION", "access": dataPerm(u.ProgramRead, u.ProgramWrite),
+			"onlyEnrollOnce": c.OnlyEnrollOnce, "selectEnrollmentDatesInFuture": c.FutureEnrollmentDates,
+			"selectIncidentDatesInFuture": c.FutureIncidentDates, "trackedEntityType": tetMeta,
+			"programStages": stages, "programTrackedEntityAttributes": attrs}
 	}
-	prog := map[string]any{"id": Program, "name": "TB program", "programType": "WITH_REGISTRATION", "access": dataPerm(u.ProgramRead, u.ProgramWrite),
-		"onlyEnrollOnce": c.OnlyEnrollOnce, "selectEnrollmentDatesInFuture": c.FutureEnrollmentDates,
-		"selectIncidentDatesInFuture": c.FutureIncidentDates,
-		"trackedEntityType": map[string]any{"id": TET, "access": dataPerm(!u.NoTETRead, !u.NoTETRead),
-			"trackedEntityTypeAttributes": []any{attr(AttrFirstName, false, false), attr(AttrLastName, false, false)}},
-		"programStages":                  stages,
-		"programTrackedEntityAttributes": []any{attr(AttrNationalI, false, true), attr(AttrTBID, true, true)}}
-	all := []any{prog}
+	prog := trackerProgram(Program, []any{attr(AttrNationalI, false, true), attr(AttrTBID, true, true)})
+	hiv := trackerProgram(ProgramHIV, []any{attr(AttrNationalI, false, true), attr(AttrHIVID, false, false)})
+	all := []any{prog, hiv}
 	if c.gen != nil {
 		all = append(all, c.gen.programMeta()...)
 	}
@@ -969,7 +1064,7 @@ func (c *Central) listTEs(w http.ResponseWriter, r *http.Request, u *User) {
 	}
 	q := r.URL.Query()
 	byType := q.Get("program") == "" && q.Get("trackedEntityType") == TET // registered here, no enrollments
-	if !byType && (q.Get("program") != Program || !u.ProgramRead) {
+	if !byType && (!isTrackerProgram(q.Get("program")) || !u.ProgramRead) {
 		webMessage(w, 400, "Program is specified but does not exist", "E1003")
 		return
 	}
@@ -1018,6 +1113,7 @@ func (c *Central) listTEs(w http.ResponseWriter, r *http.Request, u *User) {
 			continue // owned elsewhere for the program, or protected from this user
 		}
 		te := deepCopy(o)
+		te["attributes"] = attributesFor(o, q.Get("program"), true)
 		var enrs []any
 		latest := tracker.Str(te, "updatedAt")
 		for _, eu := range enrsOf[uid] {
@@ -1026,6 +1122,7 @@ func (c *Central) listTEs(w http.ResponseWriter, r *http.Request, u *User) {
 				continue // a program's listing holds only its enrollments
 			}
 			en := deepCopy(e)
+			en["attributes"] = attributesFor(o, tracker.Str(e, "program"), false)
 			latest = max(latest, tracker.Str(en, "updatedAt"))
 			var evs []any
 			for _, vu := range evsOf[eu] {
@@ -1065,7 +1162,7 @@ func (c *Central) listTEs(w http.ResponseWriter, r *http.Request, u *User) {
 		}
 		te["enrollments"] = enrs
 		te["relationships"] = []any{}
-		te["programOwners"] = []any{tracker.M{"orgUnit": c.owner(uid), "trackedEntity": uid, "program": Program}}
+		te["programOwners"] = []any{tracker.M{"orgUnit": c.owner(uid), "trackedEntity": uid, "program": q.Get("program")}}
 		tes = append(tes, te)
 	}
 	c.mu.Unlock()
@@ -1236,6 +1333,22 @@ func (c *Central) importTracker(w http.ResponseWriter, r *http.Request, u *User)
 	ts := c.now()
 	for _, it := range okItems {
 		data := deepCopy(it.Data)
+		// Attribute values belong to the person, whether sent on it or on an enrollment;
+		// an update changes only those it sends.
+		switch it.Kind {
+		case "trackedEntity":
+			var held []any
+			if old := c.objects[it.UID]; old != nil {
+				held = anyList(old["attributes"])
+			}
+			data["attributes"] = mergeAttributes(held, anyList(data["attributes"]))
+		case "enrollment":
+			if te := c.objects[it.TE]; te != nil && len(anyList(data["attributes"])) > 0 {
+				te["attributes"] = mergeAttributes(anyList(te["attributes"]), anyList(data["attributes"]))
+				te["updatedAt"] = ts
+			}
+			delete(data, "attributes")
+		}
 		if old := c.objects[it.UID]; old != nil {
 			data["createdBy"], data["createdAt"] = old["createdBy"], old["createdAt"]
 		} else {

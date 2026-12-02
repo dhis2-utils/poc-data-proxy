@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -43,7 +44,7 @@ func TestFakeEventPrograms(t *testing.T) {
 		t.Fatalf("event programs: %v", got)
 	}
 	_, tr := do("nurse_a", "GET", "/api/programs?"+q(url.Values{"filter": {"programType:eq:WITH_REGISTRATION"}}), "")
-	if got := ids(tr, "programs", "id"); len(got) != 1 || got[0] != Program {
+	if got := ids(tr, "programs", "id"); !slices.Equal(got, []string{Program, ProgramHIV}) {
 		t.Fatalf("tracker programs: %v", got)
 	}
 	_, byID := do("nurse_a", "GET", "/api/programs?"+q(url.Values{"filter": {"id:in:[" + Program + "," + EventProgram + "]"}}), "")
