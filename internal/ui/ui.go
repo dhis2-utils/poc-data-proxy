@@ -260,7 +260,7 @@ type userRow struct {
 func (u *UI) handleAdmin(w http.ResponseWriter, r *http.Request) {
 	h := u.H
 	outbox, _ := h.Store.RecentOutbox(50)
-	issues, _ := h.Store.Issues(false, 100)
+	issues, _ := h.Refusals.Recent(100)
 	users, _ := h.Store.Users()
 	names := map[int64]string{}
 	var rows []userRow
@@ -279,36 +279,21 @@ func (u *UI) handleAdmin(w http.ResponseWriter, r *http.Request) {
 	}
 	metaChecked, metaChanged := h.MetadataTimes()
 	type issueRow struct {
-		*store.Issue
-		User    string
-		Message string
-		Object  string
+		ID                                                        int64
+		Object, Kind, User, Message, CreatedAt, ReportedCentralAt string
 	}
 	var irows []issueRow
 	for _, is := range issues {
-		var e struct {
-			Message string `json:"message"`
-			Reports []struct {
-				ErrorCode string `json:"errorCode"`
-				Message   string `json:"message"`
-			} `json:"errorReports"`
+		msg := is.Why.Text()
+		if rs := is.Why.Reports; len(rs) > 0 {
+			msg = rs[0].ErrorCode + ": " + rs[0].Message
 		}
-		json.Unmarshal(is.Error, &e)
-		msg := e.Message
-		if len(e.Reports) > 0 {
-			msg = e.Reports[0].ErrorCode + ": " + e.Reports[0].Message
-		}
-		row := issueRow{Issue: is, User: names[is.UserID], Message: tracker.Redact(msg), Object: is.ObjectUID}
+		row := issueRow{ID: is.ID, Object: is.Object, Kind: is.Kind, User: names[is.User], Message: tracker.Redact(msg),
+			CreatedAt: is.At, ReportedCentralAt: is.ReportedAt}
 		if is.Kind == store.OutboxAggregate {
-			var x struct {
-				Edit struct {
-					Value *string `json:"value"`
-				} `json:"edit"`
-			}
-			json.Unmarshal(is.Error, &x)
-			row.Object = h.AggLabel(is.ObjectUID)
-			if x.Edit.Value != nil {
-				row.Object += ": " + *x.Edit.Value
+			row.Object = h.AggLabel(is.Object)
+			if ed := is.Why.Edit; ed != nil && ed.Value != nil {
+				row.Object += ": " + *ed.Value
 			}
 		}
 		irows = append(irows, row)

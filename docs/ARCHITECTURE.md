@@ -493,6 +493,7 @@ What each package holds is in [DEVELOPMENT.md](DEVELOPMENT.md), "Layout". This t
 | `internal/tracker` | `TestQueryPlansUseIndexes`, `TestFirstPageReadsOnWithoutGaps`, `TestPagesReadOnFromLastPosition` |
 | `internal/access` | Twin users in the access matrix |
 | `internal/sync` | `TestCentralLoad`, `TestReconnectBeforePush` |
+| `internal/refusal` (refused and blocked changes: what blocks what, when an issue closes, what is sent again; the only code that reads or writes issues) | `TestWhatWaitsForARefusedPerson`, `TestOnlyThisModuleReadsIssues`, the refusal scenarios in `internal/e2e` |
 | `internal/aggregate`, `internal/aggregateapi` | `TestAggregateOracle`, the `TestAggregate*` scenarios, `TestAggregateDataEntryApp` |
 | `internal/store` | `TestMigrationOnFullStore` |
 | `internal/hubcrypto` | Unit tests |

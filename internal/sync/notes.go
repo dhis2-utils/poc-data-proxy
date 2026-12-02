@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dhis2/facility-hub/internal/core"
+	"github.com/dhis2/facility-hub/internal/refusal"
 	"github.com/dhis2/facility-hub/internal/store"
 	"github.com/dhis2/facility-hub/internal/tracker"
 )
@@ -29,9 +30,9 @@ func (w *Worker) pushNote(ctx context.Context, e *store.OutboxEntry) (pushResult
 		return pushResult{}, h.Store.FinishOutbox(e.Seq, store.OutboxRejected, fmt.Sprintf("corrupt payload: %v", err))
 	}
 	refuse := func(code, message string) (pushResult, error) {
-		issue, _ := json.Marshal(map[string]any{"message": message,
-			"errorReports": []map[string]string{{"errorCode": code, "message": message}}, "note": p.Note})
-		if err := h.Store.AddIssue(e.Seq, p.UID, store.OutboxNote, e.UserID, issue, ""); err != nil {
+		why := refusal.Refused(code, message)
+		why.Note = p.Note
+		if err := h.Refusals.RefuseEdit(e.Seq, p.UID, store.OutboxNote, e.UserID, why); err != nil {
 			slog.Error("add issue", "err", err)
 		}
 		slog.Warn("note refused", "seq", e.Seq, "record", p.UID, "code", code)

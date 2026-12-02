@@ -16,6 +16,7 @@ import (
 	"github.com/dhis2/facility-hub/internal/aggregate"
 	"github.com/dhis2/facility-hub/internal/central"
 	"github.com/dhis2/facility-hub/internal/core"
+	"github.com/dhis2/facility-hub/internal/refusal"
 	"github.com/dhis2/facility-hub/internal/store"
 	"github.com/dhis2/facility-hub/internal/tracker"
 )
@@ -305,9 +306,9 @@ func (w *Worker) pushAggregate(ctx context.Context, e *store.OutboxEntry) (pushR
 		return pushResult{}, nil
 	}
 	if w.authorGone(e.UserID) {
-		issue, _ := json.Marshal(map[string]any{"message": tracker.NoLoginMessage,
-			"errorReports": []map[string]string{{"errorCode": tracker.NoLoginCode, "message": tracker.NoLoginMessage}}, "edit": ed})
-		if err := h.Store.AddIssue(e.Seq, ed.CellKey(), store.OutboxAggregate, e.UserID, issue, ""); err != nil {
+		why := refusal.Refused(tracker.NoLoginCode, tracker.NoLoginMessage)
+		why.Edit = &ed
+		if err := h.Refusals.RefuseEdit(e.Seq, ed.CellKey(), store.OutboxAggregate, e.UserID, why); err != nil {
 			slog.Error("add issue", "err", err)
 		}
 		h.Store.MarkAggFormStale(ed.Form.String())
@@ -367,9 +368,9 @@ func (w *Worker) pushAggregate(ctx context.Context, e *store.OutboxEntry) (pushR
 	if cur, err := h.Store.OutboxPayload(e.Seq); err != nil || !bytes.Equal(cur, payload) {
 		return pushResult{}, err // replaced by a later edit meanwhile: push that one
 	}
-	issue, _ := json.Marshal(map[string]any{"message": msg.Message,
-		"errorReports": []map[string]string{{"errorCode": msg.ErrorCode, "message": msg.Message}}, "edit": ed})
-	if err := h.Store.AddIssue(e.Seq, ed.CellKey(), store.OutboxAggregate, e.UserID, issue, ""); err != nil {
+	why := refusal.Refused(msg.ErrorCode, msg.Message)
+	why.Edit = &ed
+	if err := h.Refusals.RefuseEdit(e.Seq, ed.CellKey(), store.OutboxAggregate, e.UserID, why); err != nil {
 		slog.Error("add issue", "err", err)
 	}
 	slog.Warn("aggregate edit refused", "seq", e.Seq, "cell", ed.CellKey(), "code", msg.ErrorCode)
@@ -387,14 +388,11 @@ func refusalNote(msg string) string { return tracker.Redact(msg) }
 // aggregateReplaced reports whether the cell a refused aggregate edit set has changed
 // on central since the edit was made, by the hub's copy of the form: resending the
 // edit would undo that change.
-func (w *Worker) aggregateReplaced(is *store.Issue) bool {
-	var issue struct {
-		Edit aggregate.Edit `json:"edit"`
-	}
-	if json.Unmarshal(is.Error, &issue) != nil || issue.Edit.At == "" {
+func (w *Worker) aggregateReplaced(is *refusal.Refusal) bool {
+	if is.Why.Edit == nil || is.Why.Edit.At == "" {
 		return false
 	}
-	ed := issue.Edit
+	ed := *is.Why.Edit
 	f, err := w.H.Store.GetAggForm(ed.Form.String())
 	if err != nil || f == nil {
 		return false

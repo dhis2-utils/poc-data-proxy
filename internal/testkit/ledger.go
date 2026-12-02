@@ -129,22 +129,17 @@ func (l *Ledger) Check() []Line {
 	e := l.e
 	e.T.Helper()
 	open := map[string]string{}
-	issues, err := e.App.Hub.Store.UnresolvedIssues(100000)
+	refused, err := e.App.Hub.Refusals.Open()
 	if err != nil {
 		e.T.Fatal(err)
 	}
-	for _, is := range issues {
-		var stored struct {
-			Message      string
-			ErrorReports []struct{ ErrorCode string }
-		}
-		json.Unmarshal(is.Error, &stored)
-		open[is.ObjectUID] = stored.Message
-		for _, r := range stored.ErrorReports {
-			open[is.ObjectUID] += " [" + r.ErrorCode + "]"
+	for _, is := range refused.All {
+		open[is.Object] = is.Why.Text()
+		for _, r := range is.Why.Reports {
+			open[is.Object] += " [" + r.ErrorCode + "]"
 		}
 		if !e.issueOnCentral(fmt.Sprintf("%s-%d", e.App.Hub.HubID(), is.ID)) {
-			open[is.ObjectUID] += " (not in facility-hub-issues on central)"
+			open[is.Object] += " (not in facility-hub-issues on central)"
 		}
 	}
 	last := map[string]int{}

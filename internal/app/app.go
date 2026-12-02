@@ -289,7 +289,7 @@ func reset(h *core.Hub, w *hubsync.Worker, stk *stick.Stick, by string, discard 
 	if err := w.ReportIssues(ctx); err != nil {
 		return fmt.Errorf("reporting refused changes to central: %w", err)
 	}
-	if is, _ := h.Store.Issues(true, 1); len(is) > 0 {
+	if is, _ := h.Refusals.Unreported(1); len(is) > 0 {
 		return errors.New("refused changes are not yet reported to central")
 	}
 	if n := h.Store.CountOutbox(store.OutboxRejected) + h.Store.CountOutbox(store.OutboxPartial); n > 0 && !discard {

@@ -137,10 +137,10 @@ func (a *API) ownRefusedRecord(sess *core.Session, r *http.Request) bool {
 		uid = q.Get("trackedEntity") + q.Get("enrollment") + q.Get("event")
 	}
 	rec := a.record(uid)
-	if rec == "" || !a.H.Store.RecordHasRejected(rec) {
+	if rec == "" || !a.H.Refusals.RecordHasRefused(rec) {
 		return false
 	}
-	uids, _ := a.H.Store.OpenIssueObjectsOf(sess.UserID)
+	uids, _ := a.H.Refusals.OwnObjects(sess.UserID)
 	for _, u := range uids {
 		if a.record(u) == rec {
 			return true
@@ -181,7 +181,7 @@ func (a *API) fillRefused(sess *core.Session, r *http.Request, body []byte) []by
 			continue
 		}
 		if !asked {
-			own, _ = a.H.Store.OpenIssueObjectsOf(sess.UserID)
+			own, _ = a.H.Refusals.OwnObjects(sess.UserID)
 			asked = true
 		}
 		if slices.Contains(own, it.UID) {
@@ -216,7 +216,7 @@ func (a *API) createRefused(sess *core.Session, r *http.Request, body []byte) {
 		return
 	}
 	items := tracker.Flatten(p)
-	own, _ := a.H.Store.OpenIssueObjectsOf(sess.UserID)
+	own, _ := a.H.Refusals.OwnObjects(sess.UserID)
 	for _, it := range items {
 		if !slices.Contains(own, it.UID) {
 			return

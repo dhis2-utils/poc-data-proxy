@@ -3,10 +3,8 @@ package ui
 import (
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 
-	"github.com/dhis2/facility-hub/internal/aggregate"
 	"github.com/dhis2/facility-hub/internal/store"
 	"github.com/dhis2/facility-hub/internal/tracker"
 )
@@ -76,7 +74,7 @@ type ownRefusal struct {
 // Nobody else's: the page's issue table shows those, masked.
 func (u *UI) ownRefusals(userID int64) []*ownRefusal {
 	h := u.H
-	issues, _ := h.Store.OpenIssuesOf(userID, 100)
+	issues, _ := h.Refusals.OpenOf(userID, 100)
 	facility, facilityName := h.Facility(), ""
 	if rt := h.Runtime(); rt != nil {
 		facilityName = rt.FacilityName
@@ -109,13 +107,8 @@ func (u *UI) ownRefusals(userID int64) []*ownRefusal {
 	var out []*ownRefusal
 	byUID := map[string]*ownRefusal{}
 	for _, is := range issues {
-		var e struct {
-			Message string                `json:"message"`
-			Reports []tracker.ErrorReport `json:"errorReports"`
-			Edit    *aggregate.Edit       `json:"edit"`
-		}
-		json.Unmarshal(is.Error, &e)
-		r := &ownRefusal{When: is.CreatedAt, Kind: is.Kind, Object: is.ObjectUID}
+		e := is.Why
+		r := &ownRefusal{When: is.At, Kind: is.Kind, Object: is.Object}
 		if len(r.When) > 16 {
 			r.When = strings.Replace(r.When[:16], "T", " ", 1)
 		}
@@ -123,14 +116,14 @@ func (u *UI) ownRefusals(userID int64) []*ownRefusal {
 			r.Messages = append(r.Messages, rep.Message)
 			r.Codes = append(r.Codes, rep.ErrorCode)
 		}
-		if len(r.Messages) == 0 && e.Message != "" {
-			r.Messages = []string{e.Message}
+		if len(r.Messages) == 0 && e.Text() != "" {
+			r.Messages = []string{e.Text()}
 		}
-		if by, ok := strings.CutPrefix(e.Message, "blocked by "); ok {
-			r.WaitsFor = by
+		if ws := h.Refusals.WaitsFor(is); len(ws) > 0 {
+			r.WaitsFor = ws[0]
 		}
 		if is.Kind == store.OutboxAggregate {
-			r.Kind, r.Object = "data value", h.AggLabel(is.ObjectUID)
+			r.Kind, r.Object = "data value", h.AggLabel(is.Object)
 			if e.Edit != nil {
 				r.OrgUnit = ouName(e.Edit.Form.OrgUnit)
 				if v := e.Edit.Value; v != nil {
@@ -140,7 +133,7 @@ func (u *UI) ownRefusals(userID int64) []*ownRefusal {
 					r.Values = append(r.Values, ownValue{"comment", *c})
 				}
 			}
-		} else if it := itemsOf(is.OutboxSeq)[is.ObjectUID]; it != nil {
+		} else if it := itemsOf(is.OutboxSeq)[is.Object]; it != nil {
 			r.OrgUnit = ouName(tracker.Str(it.Data, "orgUnit"))
 			prog := tracker.Str(it.Data, "program")
 			if prog == "" {
@@ -151,19 +144,11 @@ func (u *UI) ownRefusals(userID int64) []*ownRefusal {
 			}
 			r.Values = itemValues(it)
 			r.Capture = captureLink(h.Index, it)
-			if r.WaitsFor == "" && slices.Contains(r.Codes, "E5000") {
-				switch it.Kind {
-				case store.KindEnrollment:
-					r.WaitsFor = it.TE
-				case store.KindEvent:
-					r.WaitsFor = it.Enrollment
-				}
-			}
 		} else {
 			r.ValuesGone = true
 		}
 		r.Closes = closedBy(r.Codes)
-		if o := h.Index.Get(is.ObjectUID); o != nil && o.SyncState == store.SyncSuperseded {
+		if is.Superseded {
 			r.Closes = ClosedByManager
 		}
 		if r.Closes != ClosedByAuthor || r.WaitsFor != "" {
