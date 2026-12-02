@@ -2,17 +2,20 @@ package e2e
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 
+	"github.com/dhis2/facility-hub/internal/core"
 	fc "github.com/dhis2/facility-hub/internal/fakecentral"
 	"github.com/dhis2/facility-hub/internal/store"
 	"github.com/dhis2/facility-hub/internal/tracker"
 )
 
 // The hub's copy follows central's (review R-28): an online read with a narrow fields
-// list keeps the stored person and program of an enrollment, and a pull's whole event
-// replaces the data values, so a value cleared on central goes from the hub too.
+// list keeps the stored person and program of an enrollment, and central's data values
+// replace the hub's, from a pull or an online read that holds them, so a value cleared
+// on central goes from the hub too.
 func TestCopyFollowsCentral(t *testing.T) {
 	e := newEnv(t)
 	e.setup()
@@ -30,14 +33,14 @@ func TestCopyFollowsCentral(t *testing.T) {
 
 	// GET /api/tracker/enrollments/<E>?fields=enrollment,orgUnit,status, with a change.
 	narrow := tracker.M{"enrollments": []any{tracker.M{"enrollment": "SeedEn00001", "orgUnit": fc.Facility, "status": "COMPLETED"}}}
-	if _, err := h.UpsertCentral(u.ID, narrow, false); err != nil {
+	if _, err := h.StoreCentral(u.ID, narrow, core.Answer{From: core.Read}); err != nil {
 		t.Fatal(err)
 	}
 	if o := h.Index.Get("SeedEn00001"); o == nil || o.TE != "SeedTe00001" || o.Program != fc.Program {
 		t.Errorf("after a narrow read: %+v, want person and program kept", o)
 	}
 	narrowEv := tracker.M{"events": []any{tracker.M{"event": "SeedEv00001", "status": "COMPLETED"}}}
-	if _, err := h.UpsertCentral(u.ID, narrowEv, false); err != nil {
+	if _, err := h.StoreCentral(u.ID, narrowEv, core.Answer{From: core.Read}); err != nil {
 		t.Fatal(err)
 	}
 	if o := h.Index.Get("SeedEv00001"); o == nil || o.TE != "SeedTe00001" || o.Enrollment != "SeedEn00001" ||
@@ -55,26 +58,38 @@ func TestCopyFollowsCentral(t *testing.T) {
 		dv, _ := h.Index.Full(o)["dataValues"].([]any)
 		return dv
 	}
-	if _, err := h.UpsertCentral(u.ID, ev("2026-11-01T00:00:00.000", tracker.M{"dataElement": "DeWeight001", "value": "70"}), true); err != nil {
+	if _, err := h.StoreCentral(u.ID, ev("2026-11-01T00:00:00.000", tracker.M{"dataElement": "DeWeight001", "value": "70"}), core.Answer{From: core.Pulled}); err != nil {
 		t.Fatal(err)
 	}
 	if dv := values(); len(dv) != 1 {
 		t.Fatalf("data values %v, want one", dv)
 	}
-	// An online read naming other fields keeps the values.
-	if _, err := h.UpsertCentral(u.ID, tracker.M{"events": []any{tracker.M{"event": "SeedEv00001", "status": "ACTIVE",
-		"dataValues": []any{}}}}, false); err != nil {
+	// An online read naming other fields keeps the values: central leaves out the keys
+	// a fields list does not name (checked on 2.42.7.1 and 2.43.2.1, 2 December 2026).
+	if _, err := h.StoreCentral(u.ID, tracker.M{"events": []any{tracker.M{"event": "SeedEv00001", "status": "ACTIVE"}}},
+		core.Answer{From: core.Read}); err != nil {
 		t.Fatal(err)
 	}
 	if dv := values(); len(dv) != 1 {
 		t.Errorf("after an online read: data values %v, want kept", dv)
 	}
 	// The pull's whole event without the value: cleared on central.
-	if _, err := h.UpsertCentral(u.ID, ev("2026-11-02T00:00:00.000"), true); err != nil {
+	if _, err := h.StoreCentral(u.ID, ev("2026-11-02T00:00:00.000"), core.Answer{From: core.Pulled}); err != nil {
 		t.Fatal(err)
 	}
 	if dv := values(); len(dv) != 0 {
 		t.Errorf("after a pull: data values %v, want none", dv)
+	}
+	// So does an online read that holds the event's data values.
+	if _, err := h.StoreCentral(u.ID, ev("2026-11-03T00:00:00.000", tracker.M{"dataElement": "DeWeight001", "value": "71"}), core.Answer{From: core.Pulled}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.StoreCentral(u.ID, tracker.M{"events": []any{tracker.M{"event": "SeedEv00001", "updatedAt": "2026-11-04T00:00:00.000",
+		"dataValues": []any{}}}}, core.Answer{From: core.Read}); err != nil {
+		t.Fatal(err)
+	}
+	if dv := values(); len(dv) != 0 {
+		t.Errorf("after an online read with the event's data values: %v, want none", dv)
 	}
 }
 
@@ -97,7 +112,7 @@ func TestNoTimeIsNotOld(t *testing.T) {
 	}
 	enr := tracker.M{"enrollments": []any{tracker.M{"enrollment": "NoTimeEn001", "trackedEntity": "SeedTe00001", "program": fc.Program,
 		"orgUnit": fc.Facility, "status": "COMPLETED", "enrolledAt": "2026-10-07", "occurredAt": "2026-10-07"}}}
-	if _, err := h.UpsertSaved(u.ID, enr, map[string]bool{"NoTimeEn001": true}); err != nil {
+	if _, err := h.StoreCentral(u.ID, enr, core.Answer{From: core.Saved, Objects: map[string]bool{"NoTimeEn001": true}}); err != nil {
 		t.Fatal(err)
 	}
 	if o := h.Index.Get("NoTimeEn001"); o == nil || o.Stub {
@@ -166,7 +181,7 @@ func TestPullDoesNotOverwriteSaveInBetween(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			if _, err := h.UpsertCentral(u.ID, central, true); err != nil {
+			if _, err := h.StoreCentral(u.ID, central, core.Answer{From: core.Pulled}); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -174,5 +189,83 @@ func TestPullDoesNotOverwriteSaveInBetween(t *testing.T) {
 		if o := h.Index.Get("SeedEv00001"); code == 200 && (o == nil || o.SyncState != store.SyncPending) {
 			t.Fatalf("round %d: saved offline, then the event is %+v, want pending", i, o)
 		}
+	}
+}
+
+// A person's attributes central's answer covers but leaves out are cleared on central,
+// and go from the hub's copy too; those it does not cover stay. As Android's SDK reads
+// a download: a pull for a program covers that program's attributes, an answer without
+// a program the person type's and those of the programs the person is enrolled in.
+func TestCopyDropsClearedAttributesItCovers(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	a := e.web("nurse_a")
+	a.login()
+	e.sync()
+	h := e.app.Hub
+	u, err := h.Store.UserByName("nurse_a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	person := func(updated string, attrs ...string) tracker.M {
+		var list []any
+		for i := 0; i < len(attrs); i += 2 {
+			list = append(list, tracker.M{"attribute": attrs[i], "value": attrs[i+1]})
+		}
+		return tracker.M{"trackedEntities": []any{tracker.M{"trackedEntity": "SeedTe00001", "trackedEntityType": fc.TET,
+			"orgUnit": fc.Facility, "createdAt": "2026-10-07T00:00:00.000", "updatedAt": updated, "attributes": list}}}
+	}
+	held := func() []string {
+		attrs, _ := h.Index.Full(h.Index.Get("SeedTe00001"))["attributes"].([]any)
+		return uids(attrs, "attribute")
+	}
+	// Central lists the program's attributes on each enrollment too.
+	enrollment := func(updated string, attrs ...string) tracker.M {
+		var list []any
+		for i := 0; i < len(attrs); i += 2 {
+			list = append(list, tracker.M{"attribute": attrs[i], "value": attrs[i+1]})
+		}
+		return tracker.M{"enrollments": []any{tracker.M{"enrollment": "SeedEn00001", "trackedEntity": "SeedTe00001", "program": fc.Program,
+			"orgUnit": fc.Facility, "status": "ACTIVE", "enrolledAt": "2026-10-07T00:00:00.000", "createdAt": "2026-10-07T00:00:00.000",
+			"updatedAt": updated, "attributes": list}}}
+	}
+	enrolled := func() []string {
+		attrs, _ := h.Index.Full(h.Index.Get("SeedEn00001"))["attributes"].([]any)
+		return uids(attrs, "attribute")
+	}
+	all := []string{fc.AttrFirstName, "Sia", fc.AttrLastName, "Kamara", fc.AttrNationalI, "NAT-0001"}
+	store := func(p tracker.M, ans core.Answer) {
+		t.Helper()
+		if _, err := h.StoreCentral(u.ID, p, ans); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store(person("2026-11-01T00:00:00.000", all...), core.Answer{From: core.Pulled, Program: fc.Program})
+	if got := held(); len(got) != 3 {
+		t.Fatalf("attributes %v, want three", got)
+	}
+
+	// A pull for the TB program without the national ID and the last name: the national
+	// ID is the program's, so it goes; the last name is the person type's, so it stays.
+	store(person("2026-11-02T00:00:00.000", fc.AttrFirstName, "Sia"), core.Answer{From: core.Pulled, Program: fc.Program})
+	if got := held(); !slices.Equal(got, []string{fc.AttrFirstName, fc.AttrLastName}) {
+		t.Errorf("after a pull for the program: %v, want first and last name", got)
+	}
+	// An online read without a program covers the person type's attributes too.
+	store(person("2026-11-03T00:00:00.000", fc.AttrFirstName, "Sia"), core.Answer{From: core.Read})
+	if got := held(); !slices.Equal(got, []string{fc.AttrFirstName}) {
+		t.Errorf("after an online read without a program: %v, want first name", got)
+	}
+	// An enrollment's answer covers its program's attributes.
+	store(enrollment("2026-11-01T00:00:00.000", fc.AttrFirstName, "Sia", fc.AttrNationalI, "NAT-0001"), core.Answer{From: core.Pulled, Program: fc.Program})
+	store(enrollment("2026-11-02T00:00:00.000", fc.AttrFirstName, "Sia"), core.Answer{From: core.Pulled, Program: fc.Program})
+	if got := enrolled(); !slices.Equal(got, []string{fc.AttrFirstName}) {
+		t.Errorf("the enrollment after a pull without the national ID: %v, want first name", got)
+	}
+	// A narrow read without attributes keeps them, and a client's save adds to them.
+	store(tracker.M{"trackedEntities": []any{tracker.M{"trackedEntity": "SeedTe00001", "orgUnit": fc.Facility}}}, core.Answer{From: core.Read})
+	store(person("", fc.AttrLastName, "Conteh"), core.Answer{From: core.Saved, Objects: map[string]bool{"SeedTe00001": true}})
+	if got := held(); !slices.Equal(got, []string{fc.AttrFirstName, fc.AttrLastName}) {
+		t.Errorf("after a narrow read and a save: %v, want first and last name", got)
 	}
 }

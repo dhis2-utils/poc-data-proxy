@@ -11,40 +11,72 @@ import (
 	"slices"
 	"time"
 
+	"github.com/dhis2/facility-hub/internal/access"
 	"github.com/dhis2/facility-hub/internal/store"
 	"github.com/dhis2/facility-hub/internal/tracker"
 )
 
-// UpsertCentral stores objects central returned to a user (pull or online read) with
-// origin=central and adds the user to their visibility set (spec 8.2, 11.3).
-// Only objects owned by the facility are stored; forceFacility is set for pulls,
-// where central already scoped the query to the facility. A pending local version
-// wins until it is pushed. It returns the UIDs stored.
-func (h *Hub) UpsertCentral(userID int64, payload tracker.M, forceFacility bool) ([]string, error) {
-	return h.upsertCentral(userID, payload, forceFacility, nil)
+// From is the kind of central answer StoreCentral holds.
+type From int
+
+const (
+	// Pulled: a pull for the facility (spec 11.3). Central scoped it to the facility
+	// already, and its records are whole for the pull's scope.
+	Pulled From = iota
+	// Read: an online read through the hub. Only what the facility owns is stored, and
+	// a list the answer leaves out (a narrow fields list) stays as the hub holds it
+	// (review R-28).
+	Read
+	// Saved: what central persisted of a save sent through the hub online. The payload
+	// is the client's, not central's answer, so its lists add to the hub's copy.
+	Saved
+	// Discarded: central's versions, or tombstones, of refused objects a hub manager
+	// discarded in the Facility Hub app. They are the facility's already.
+	Discarded
+)
+
+// Answer says what a payload given to StoreCentral is.
+type Answer struct {
+	From From
+	// Program is the program the request named, or the pull's scope ("tet:<type>"); ""
+	// for none. It decides which attributes the answer covers.
+	Program string
+	// Objects: for Saved, whether central persisted each object sent; for Discarded,
+	// the objects discarded. Their refused copies are replaced.
+	Objects map[string]bool
 }
 
-// ReplaceDiscarded stores central's versions, or tombstones, of refused objects a hub
-// manager discarded in the Facility Hub app: unlike UpsertCentral, they replace the
-// hub's refused copies of the objects in discarded. The objects are the facility's
-// already (forceFacility).
-func (h *Hub) ReplaceDiscarded(userID int64, payload tracker.M, discarded map[string]bool) ([]string, error) {
-	return h.upsertCentral(userID, payload, true, discarded)
-}
-
-// UpsertSaved stores what central persisted of a save sent through the hub online. It
-// replaces the hub's refused copies of those objects: central took a newer version
-// from this save, and the refusal closes. A superseded refusal stays open: it waits
-// for a hub manager (refusal.Supersedes). Their refused children
-// (an enrollment and events that waited for a refused person, and relationships with
-// either at one end) are sent again, as a retry from the Facility Hub app sends them.
-func (h *Hub) UpsertSaved(userID int64, payload tracker.M, persisted map[string]bool) ([]string, error) {
+// StoreCentral stores what central said to a user, with origin=central, and adds the
+// user to its visibility set (spec 8.2, 11.3). It returns the UIDs stored.
+//
+// A record with a change waiting in the outbox keeps the hub's version until it is
+// pushed; so does a refused one, until central's version supersedes the refusal
+// (refusal.Supersedes), or a Saved or Discarded answer replaces it. Where central's
+// answer, not a client's save, holds an event's data values or a person's attributes,
+// the values it leaves out are gone on central and go here too: all data values, and
+// the attributes the answer covers (as Android's SDK does on download: those of
+// Program, or without one those of the person's type and enrolled programs). Central
+// leaves a cleared value out of its answer (checked on 2.42.7.1 and 2.43.2.1, 2
+// December 2026).
+//
+// A Saved answer also sends again what waited for the refused objects central now
+// took, and shares what it stored by the local rules (ShareByRules).
+func (h *Hub) StoreCentral(userID int64, payload tracker.M, a Answer) ([]string, error) {
+	if a.From != Saved {
+		return h.upsertCentral(userID, payload, a)
+	}
 	// The payload is the client's: what the hub owns stays the hub's (review R-02).
 	tracker.StripHubOwned(payload, h.CentralTime(time.Now()))
-	waiting := h.Refusals.Waiting(persistedOnly(persisted))
-	uids, err := h.upsertCentral(userID, payload, false, persisted)
+	// Central took a newer version of these objects from this save: their refusals
+	// close, and what waited for them is sent again, as a retry from the Facility Hub
+	// app sends it. A superseded refusal stays open for a hub manager.
+	waiting := h.Refusals.Waiting(persistedOnly(a.Objects))
+	uids, err := h.upsertCentral(userID, payload, a)
 	if n, _ := h.Refusals.Release(waiting); n > 0 {
 		h.TriggerSync()
+	}
+	if err == nil {
+		h.ShareByRules(uids)
 	}
 	return uids, err
 }
@@ -60,7 +92,9 @@ func persistedOnly(persisted map[string]bool) map[string]bool {
 	return out
 }
 
-func (h *Hub) upsertCentral(userID int64, payload tracker.M, forceFacility bool, discarded map[string]bool) ([]string, error) {
+func (h *Hub) upsertCentral(userID int64, payload tracker.M, a Answer) ([]string, error) {
+	forceFacility := a.From == Pulled || a.From == Discarded
+	discarded := a.Objects // the refused copies a Saved or Discarded answer replaces
 	facility := h.Facility()
 	if facility == "" || !h.Store.Unlocked() {
 		return nil, nil
@@ -233,11 +267,8 @@ func (h *Hub) upsertCentral(userID int64, payload tracker.M, forceFacility bool,
 					full = h.Index.Full(old)
 				}
 				o.Data = tracker.Merge(full, it.Data)
-				if dv, ok := it.Data["dataValues"]; ok && forceFacility {
-					// A pull asks for whole events: their data values are all central
-					// holds, and a value cleared there goes here too (review R-28).
-					// Online reads may name fields, so they merge.
-					o.Data["dataValues"] = dv
+				if a.From != Saved {
+					h.dropCleared(o.Data, it, a, items)
 				}
 				if old.SyncState == o.SyncState && old.OwnerOrgUnit == o.OwnerOrgUnit && reflect.DeepEqual(o.Data, full) {
 					// Nothing new: only the user's visibility. Rewriting every object of
@@ -257,7 +288,7 @@ func (h *Hub) upsertCentral(userID int64, payload tracker.M, forceFacility bool,
 		o.UpdatedAt = tracker.Str(o.Data, "updatedAt")
 		if o.UpdatedAt == "" || o.Data["createdAt"] == nil {
 			// No times (an online read with a narrow fields list; a new object saved
-			// online has no createdAt, UpsertSaved gives its updatedAt): stamp the
+			// online has no createdAt, StoreCentral gives its updatedAt): stamp the
 			// hub's now, so the hub's copy carries a time until the next pull gives
 			// central's, and a full pull running meanwhile keeps the object visible
 			// to its author (S2).
@@ -446,6 +477,98 @@ func (h *Hub) MarkVisible(userID int64, slots []uint32) error {
 		return nil
 	}
 	return h.setVisibility(userID, changes)
+}
+
+// dropCleared removes from data (the hub's copy merged with central's answer it) the
+// values central no longer holds: the data values an event's answer leaves out, and
+// the attributes a person's or an enrollment's answer covers but leaves out
+// (StoreCentral). A list the answer leaves out altogether is kept: the request did not
+// ask for it.
+func (h *Hub) dropCleared(data tracker.M, it *tracker.Item, a Answer, items []*tracker.Item) {
+	switch it.Kind {
+	case store.KindEvent:
+		if dv, ok := it.Data["dataValues"]; ok {
+			data["dataValues"] = dv
+		}
+	case store.KindTrackedEntity:
+		dropAttributes(data, it.Data, func() map[string]bool { return h.coveredAttributes(it, a, items) })
+	case store.KindEnrollment:
+		// Central lists the program's attributes on each enrollment (checked on 2.42.7.1).
+		dropAttributes(data, it.Data, func() map[string]bool {
+			out := map[string]bool{}
+			if cat := h.Catalog(); cat != nil {
+				if p := cat.Programs[cmp.Or(tracker.Str(it.Data, "program"), tracker.Str(data, "program"))]; p != nil {
+					for _, at := range p.Attributes {
+						out[at.ID] = true
+					}
+				}
+			}
+			return out
+		})
+	}
+}
+
+// dropAttributes removes from data the attributes in covered that answer leaves out,
+// when answer holds attributes at all.
+func dropAttributes(data, answer tracker.M, covered func() map[string]bool) {
+	incoming, ok := answer["attributes"].([]any)
+	if !ok {
+		return
+	}
+	cov := covered()
+	sent := map[string]bool{}
+	for _, v := range incoming {
+		if m, ok := v.(tracker.M); ok {
+			sent[tracker.Str(m, "attribute")] = true
+		}
+	}
+	merged, _ := data["attributes"].([]any)
+	data["attributes"] = slices.DeleteFunc(slices.Clone(merged), func(v any) bool {
+		m, _ := v.(tracker.M)
+		id := tracker.Str(m, "attribute")
+		return cov[id] && !sent[id]
+	})
+}
+
+// coveredAttributes are the attributes a person's answer covers, as Android's SDK reads
+// a download (TrackedEntityInstanceHandler.deleteOrphanAttributes): those of the
+// program the request named, or without one those of the person's type and of the
+// programs the person is enrolled in.
+func (h *Hub) coveredAttributes(it *tracker.Item, a Answer, items []*tracker.Item) map[string]bool {
+	out := map[string]bool{}
+	cat := h.Catalog()
+	if cat == nil {
+		return out
+	}
+	add := func(attrs []access.AttrMeta) {
+		for _, at := range attrs {
+			out[at.ID] = true
+		}
+	}
+	if p := cat.Programs[a.Program]; p != nil {
+		add(p.Attributes)
+		return out
+	}
+	tet := tracker.Str(it.Data, "trackedEntityType")
+	if old := h.Index.Get(it.UID); tet == "" && old != nil {
+		tet = old.TET
+	}
+	add(cat.TETAttributes[tet])
+	programs := map[string]bool{}
+	for _, e := range h.Index.EnrollmentsOf(it.UID) {
+		programs[e.Program] = true
+	}
+	for _, x := range items {
+		if x.Kind == store.KindEnrollment && x.TE == it.UID {
+			programs[tracker.Str(x.Data, "program")] = true
+		}
+	}
+	for p := range programs {
+		if pm := cat.Programs[p]; pm != nil {
+			add(pm.Attributes)
+		}
+	}
+	return out
 }
 
 // RecordScopes notes that these tracked entities were fetched in full for scope.

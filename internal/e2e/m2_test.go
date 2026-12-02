@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/dhis2/facility-hub/internal/core"
 	fc "github.com/dhis2/facility-hub/internal/fakecentral"
 	"github.com/dhis2/facility-hub/internal/tracker"
 )
@@ -41,7 +42,7 @@ func TestM2AuthorKeepsOwnRecordsAfterPush(t *testing.T) {
 	}
 	central := h.Index.Full(te)
 	central["updatedAt"] = "2099-01-01T00:00:00.000" // central's own time, which the hub's copy lacks
-	if _, err := h.UpsertCentral(nb.ID, tracker.M{"trackedEntities": []any{central}}, true); err != nil {
+	if _, err := h.StoreCentral(nb.ID, tracker.M{"trackedEntities": []any{central}}, core.Answer{From: core.Pulled}); err != nil {
 		t.Fatal(err)
 	}
 	e.offline()

@@ -294,7 +294,7 @@ func (s *scene) referredEvents(enrollment, stage, ou string) int {
 // facility. The nurse cannot open the referral until she breaks the glass (temporary
 // ownership, on central through the hub online); then she opens the referred event and
 // completes it, as Capture would. Offline the hub must not show what she reached
-// through temporary ownership: it must not outlive the connection (core.UpsertCentral),
+// through temporary ownership: it must not outlive the connection (core.StoreCentral),
 // and the hub cannot tell when central ends it.
 func TestC10ProtectedAfterBreakingTheGlass(t *testing.T) {
 	s := begin(t)
