@@ -1349,6 +1349,18 @@ func (c *Central) importTracker(w http.ResponseWriter, r *http.Request, u *User)
 			}
 			delete(data, "attributes")
 		}
+		if old := c.objects[it.UID]; old != nil && (it.Kind == "event" || it.Kind == "enrollment") {
+			// Notes are only ever added: an update keeps the notes held, with or without
+			// "notes" in it (2.42.7.1 and 2.43.2.1, 2 December 2026).
+			notes := anyList(old["notes"])
+			for _, n := range anyList(data["notes"]) {
+				id := noteID(n)
+				if !slices.ContainsFunc(notes, func(h any) bool { return noteID(h) == id }) {
+					notes = append(notes, n)
+				}
+			}
+			data["notes"] = notes
+		}
 		if old := c.objects[it.UID]; old != nil {
 			data["createdBy"], data["createdAt"] = old["createdBy"], old["createdAt"]
 		} else {
@@ -1517,4 +1529,12 @@ func (c *Central) addNote(w http.ResponseWriter, r *http.Request, u *User, uid s
 		"createdBy": map[string]any{"uid": u.UID, "username": u.Username}})
 	c.NoteRequests = append(c.NoteRequests, uid)
 	writeJSON(w, 200, map[string]any{"note": in.Note, "value": in.Value})
+}
+
+func noteID(n any) string {
+	m, _ := n.(map[string]any)
+	if m == nil {
+		m, _ = n.(tracker.M)
+	}
+	return fmt.Sprint(m["note"])
 }

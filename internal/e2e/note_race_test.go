@@ -58,3 +58,32 @@ func TestNoteAndImportOfOneEventAtOnce(t *testing.T) {
 		check(i, i+1, value)
 	}
 }
+
+// A note and a later offline import of the same event both reach central, and the next
+// pull keeps the note on the hub: central keeps a record's notes when the record is
+// updated (checked on 2.42.7.1 and 2.43.2.1, 2 December 2026).
+func TestNoteSurvivesALaterImportOfItsEvent(t *testing.T) {
+	e := newEnv(t)
+	e.central.Seed("RcTe0000002", "RcEn0000002", "Rose", "NAT-7002", map[string]string{"RcEv0000002": fc.Stage1})
+	e.setup()
+	a := e.web("nurse_a")
+	a.login()
+	e.sync()
+
+	e.offline()
+	a.json("POST", "/api/tracker/events/RcEv0000002/note", map[string]any{"note": "RcNote10001", "value": "seen"}, 200)
+	ev := event("RcEv0000002", "RcEn0000002", fc.Stage1)
+	ev["events"].([]any)[0].(map[string]any)["dataValues"] = []any{map[string]any{"dataElement": "DeWeight001", "value": "61"}}
+	a.json("POST", "/api/tracker?async=false", ev, 200)
+	e.online()
+	e.sync()
+	e.sync()
+
+	if got := uids(e.central.Object("RcEv0000002")["notes"], "note"); !slices.Equal(got, []string{"RcNote10001"}) {
+		t.Errorf("central's event has notes %v, want RcNote10001", got)
+	}
+	e.offline()
+	if got := uids(a.json("GET", "/api/tracker/events/RcEv0000002?fields=notes", nil, 200)["notes"], "note"); !slices.Equal(got, []string{"RcNote10001"}) {
+		t.Errorf("after the pull the hub's event has notes %v, want RcNote10001", got)
+	}
+}
