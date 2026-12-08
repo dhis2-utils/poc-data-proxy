@@ -1,6 +1,8 @@
 package e2e
 
 import (
+	"encoding/json"
+	"fmt"
 	"testing"
 
 	fc "github.com/dhis2/facility-hub/internal/fakecentral"
@@ -81,4 +83,52 @@ func TestOfflineAttributeEditShowsInEachRead(t *testing.T) {
 			t.Errorf("%s: national ID %q, want the offline NAT-7599", path, got)
 		}
 	}
+}
+
+// A person transferred to another facility in one program only stays at the facility
+// in the other. Offline, the hub answers as central does online: with each program,
+// that program's enrollment and owner; after the transfer, the person with the program
+// still owned here, and "needs connection" with the program owned elsewhere, where
+// central refuses (FINDINGS.md, "Found by testing", 10).
+func TestTransferInOneProgramOnly(t *testing.T) {
+	e := newEnv(t)
+	e.central.Seed("PgTe0000003", "PgEnTb00003", "Fatu", "NAT-7601", nil)
+	e.central.Enrol("PgTe0000003", "PgEnHiv0003", fc.ProgramHIV, nil)
+	e.setup()
+	a := e.web("nurse_a")
+	a.login()
+	e.sync()
+
+	read := func(program string) (int, string) {
+		t.Helper()
+		st, body := a.do("GET", "/api/tracker/trackedEntities/PgTe0000003?program="+program+"&fields=enrollments,programOwners", nil)
+		var p struct {
+			Enrollments   []struct{ Enrollment, Program string }
+			ProgramOwners []struct{ OrgUnit, Program string }
+		}
+		json.Unmarshal(body, &p)
+		return st, fmt.Sprintf("enrollments %v, owners %v", p.Enrollments, p.ProgramOwners)
+	}
+	compare := func(when string, offlineStatus map[string]int) {
+		t.Helper()
+		for _, program := range []string{fc.Program, fc.ProgramHIV} {
+			cst, central := read(program) // online: central's answer
+			e.offline()
+			hst, hub := read(program)
+			e.online()
+			want := cst
+			if s, ok := offlineStatus[program]; ok {
+				want = s
+			}
+			if hst != want || (hst == 200 && hub != central) {
+				t.Errorf("%s, program %s: central answers %d %s; the hub offline %d %s", when, program, cst, central, hst, hub)
+			}
+		}
+	}
+	compare("before the transfer", nil)
+
+	e.central.TransferIn("PgTe0000003", fc.ProgramHIV, fc.OtherFacility)
+	e.app.Hub.Cfg.OwnershipCheckInterval = 0 // the hourly ownership check, now
+	e.sync()
+	compare("after the transfer in HIV", map[string]int{fc.ProgramHIV: 503})
 }

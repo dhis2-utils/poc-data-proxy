@@ -10,37 +10,47 @@ import (
 	"github.com/dhis2/facility-hub/internal/tracker"
 )
 
-// Ownership of the program, as central keeps it per tracked entity and program.
+// Ownership, as central keeps it: per tracked entity and program.
 
-// owner returns who owns te in the program: set by a transfer, else where it was
-// registered. Call with c.mu held.
-func (c *Central) owner(te string) string {
-	if ou, ok := c.owners[te]; ok {
+// owner returns who owns te in program: set by a transfer, else where it was
+// registered. Without a program, the owner in Program (the tests' first program).
+// Call with c.mu held.
+func (c *Central) owner(te, program string) string {
+	if ou, ok := c.owners[te+"|"+cmp.Or(program, Program)]; ok {
 		return ou
 	}
 	return tracker.Str(c.objects[te], "orgUnit")
 }
 
-// Transfer moves te's ownership in the program to ou (as an admin would on central).
+// Transfer moves te's ownership in Program to ou (as an admin would on central).
 func (c *Central) Transfer(te, ou string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.setOwner(te, ou)
+	c.TransferIn(te, Program, ou)
 }
 
-// Move registers te at ou and makes ou its owner, as when a person moves away.
+// TransferIn moves te's ownership in program to ou; its other programs keep theirs.
+func (c *Central) TransferIn(te, program, ou string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.setOwner(te, program, ou)
+}
+
+// Move registers te at ou and makes ou its owner in every program, as when a person
+// moves away.
 func (c *Central) Move(te, ou string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if o := c.objects[te]; o != nil {
 		o["orgUnit"] = ou
 	}
-	c.setOwner(te, ou)
+	for _, p := range []string{Program, ProgramHIV} {
+		c.setOwner(te, p, ou)
+	}
 }
 
-// setOwner moves ownership and, like DHIS2 2.42, bumps the tracked entity's updatedAt.
-func (c *Central) setOwner(te, ou string) {
-	c.owners[te] = ou
+// setOwner moves ownership in program and, like DHIS2 2.42, bumps the tracked
+// entity's updatedAt.
+func (c *Central) setOwner(te, program, ou string) {
+	c.owners[te+"|"+program] = ou
 	if o := c.objects[te]; o != nil {
 		o["updatedAt"] = c.now()
 	}
@@ -50,14 +60,15 @@ func inScope(ous []string, ou string) bool {
 	return slices.Contains(ous, ou) || slices.Contains(ous, "root")
 }
 
-// canRead applies ownership: the owner in the user's capture scope (or, for an open
-// program, search scope), or unexpired temporary ownership. Call with c.mu held.
-func (c *Central) canRead(u *User, te string) bool {
-	owner := c.owner(te)
+// canRead applies ownership in program: the owner in the user's capture scope (or,
+// for an open program, search scope), or unexpired temporary ownership. Call with
+// c.mu held.
+func (c *Central) canRead(u *User, te, program string) bool {
+	owner := c.owner(te, program)
 	if inScope(u.OrgUnits, owner) {
 		return true
 	}
-	if until, ok := c.temp[u.Username+"|"+te]; ok && time.Now().Before(until) {
+	if until, ok := c.temp[u.Username+"|"+te+"|"+cmp.Or(program, Program)]; ok && time.Now().Before(until) {
 		return true
 	}
 	if c.Protected {
@@ -81,7 +92,7 @@ func (c *Central) getTE(w http.ResponseWriter, r *http.Request, u *User, uid str
 		return
 	}
 	program := r.URL.Query().Get("program")
-	if program != "" && !c.canRead(u, uid) {
+	if program != "" && !c.canRead(u, uid, program) {
 		webMessage(w, 403, "OWNERSHIP_ACCESS_DENIED", "")
 		return
 	}
@@ -103,7 +114,7 @@ func (c *Central) getTE(w http.ResponseWriter, r *http.Request, u *User, uid str
 				enrs = append(enrs, en)
 			}
 		}
-		te["programOwners"] = []any{tracker.M{"orgUnit": c.owner(uid), "trackedEntity": uid, "program": program}}
+		te["programOwners"] = []any{tracker.M{"orgUnit": c.owner(uid, program), "trackedEntity": uid, "program": program}}
 	}
 	te["enrollments"] = orEmpty(enrs)
 	te["relationships"] = []any{}
@@ -120,7 +131,7 @@ func (c *Central) getEvent(w http.ResponseWriter, u *User, uid string) {
 		webMessage(w, 404, "Event with id "+uid+" could not be found.", "")
 		return
 	}
-	if en := c.objects[fmt.Sprint(ev["enrollment"])]; en != nil && !c.canRead(u, fmt.Sprint(en["trackedEntity"])) {
+	if en := c.objects[fmt.Sprint(ev["enrollment"])]; en != nil && !c.canRead(u, fmt.Sprint(en["trackedEntity"]), tracker.Str(en, "program")) {
 		webMessage(w, 404, "Event with id "+uid+" could not be found.", "")
 		return
 	}
@@ -134,11 +145,12 @@ func (c *Central) transfer(w http.ResponseWriter, r *http.Request, u *User) {
 	te := q.Get("trackedEntity")
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.objects[te] == nil || q.Get("program") != Program || !c.canRead(u, te) {
+	program := q.Get("program")
+	if c.objects[te] == nil || !isTrackerProgram(program) || !c.canRead(u, te, program) {
 		webMessage(w, 403, "OWNERSHIP_ACCESS_DENIED", "")
 		return
 	}
-	c.setOwner(te, cmp.Or(q.Get("orgUnit"), q.Get("ou")))
+	c.setOwner(te, program, cmp.Or(q.Get("orgUnit"), q.Get("ou")))
 	writeJSON(w, 200, map[string]any{"httpStatus": "OK", "httpStatusCode": 200, "status": "OK", "message": "Ownership transferred"})
 }
 
@@ -148,11 +160,11 @@ func (c *Central) override(w http.ResponseWriter, r *http.Request, u *User) {
 	te := q.Get("trackedEntity")
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.objects[te] == nil || q.Get("program") != Program || q.Get("reason") == "" {
+	if c.objects[te] == nil || !isTrackerProgram(q.Get("program")) || q.Get("reason") == "" {
 		webMessage(w, 409, "Temporary ownership requires a tracked entity, the program and a reason", "")
 		return
 	}
-	c.temp[u.Username+"|"+te] = time.Now().Add(c.TempAccess)
+	c.temp[u.Username+"|"+te+"|"+q.Get("program")] = time.Now().Add(c.TempAccess)
 	writeJSON(w, 200, map[string]any{"httpStatus": "OK", "httpStatusCode": 200, "status": "OK",
 		"message": "Temporary Ownership granted"})
 }
