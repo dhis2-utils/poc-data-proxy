@@ -291,8 +291,18 @@ func TestSearchesUseOnlyReadableAttributes(t *testing.T) {
 	if n := events(nurse, inAttrA+":eq:x"); n != 2 {
 		t.Errorf("a readable attribute: %d events, want 2", n)
 	}
+	// With program A, an order on program B's attribute is refused for everyone, as
+	// 2.43.3 refuses it (FINDINGS #61). Without a program, people sort by it only for a
+	// user who may read it.
+	for _, v := range []*Viewer{nurse, both} {
+		_, apiErr := f.ix.Search(v, "trackedEntities", url.Values{"program": {inProgA}, "orgUnits": {inOU},
+			"order": {inAttrB + ":desc"}, "fields": {"trackedEntity"}})
+		if apiErr == nil || apiErr.Status != 400 || apiErr.Code != "E1003" {
+			t.Errorf("program A ordered by program B's attribute: %v, want 400 E1003", apiErr)
+		}
+	}
 	people := func(v *Viewer) []string {
-		res, apiErr := f.ix.Search(v, "trackedEntities", url.Values{"program": {inProgA}, "orgUnits": {inOU},
+		res, apiErr := f.ix.Search(v, "trackedEntities", url.Values{"trackedEntityType": {inTET}, "orgUnits": {inOU},
 			"order": {inAttrB + ":desc"}, "fields": {"trackedEntity"}})
 		if apiErr != nil {
 			t.Fatal(apiErr)

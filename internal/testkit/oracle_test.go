@@ -129,3 +129,24 @@ func TestQueriesAcrossPrograms(t *testing.T) {
 		t.Error("ordered on the program's own attribute as if it were another's")
 	}
 }
+
+// The hub refuses a request as invalid (400): where central refuses it too, they
+// agree; where central answers it, the hub is stricter than that version, which is
+// safe and counted as a refusal (2.42 answers person lists filtered by another
+// program's attribute, which the hub refuses as 2.43.3 does).
+func TestJudgeHubRefusesTheRequest(t *testing.T) {
+	q := Query{Kind: "trackedEntities", Program: "P", Path: "/api/tracker/trackedEntities?program=P&orgUnits=F&filter=X:eq:1"}
+	truth := &Truth{Owned: map[string]map[string]bool{"P": {"A": true}}}
+	refusal := []byte(`{"httpStatusCode":400,"status":"ERROR","message":"Tracked entity attribute 'X' cannot be used to filter"}`)
+	answer := []byte(`{"trackedEntities":[{"trackedEntity":"A"}]}`)
+	if o := Judge(truth, q, "u", 400, refusal, 400, refusal); o.Verdict != Match {
+		t.Errorf("both refuse: %s %s, want MATCH", o.Verdict, o.Detail)
+	}
+	o := Judge(truth, q, "u", 200, answer, 400, refusal)
+	if o.Verdict != Refused || !strings.Contains(o.Detail, "cannot be used to filter") || fmt.Sprint(o.Objects) != "[A]" {
+		t.Errorf("only the hub refuses: %s %v %q, want REFUSED [A] with the hub's message", o.Verdict, o.Objects, o.Detail)
+	}
+	if o := Judge(truth, q, "u", 200, answer, 500, []byte(`{}`)); o.Verdict != Differs {
+		t.Errorf("hub fails: %s, want DIFFERS", o.Verdict)
+	}
+}
