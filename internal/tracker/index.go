@@ -29,8 +29,8 @@ type Index struct {
 	// slotMu guards nextSlot and pending: handing out a slot looks the object up in
 	// the store, and readers of the bitmaps (ix.mu) should not wait on that.
 	slotMu   sync.Mutex
-	nextSlot uint32              // last slot handed out
-	pending  map[string]uint32   // slots handed out to objects not yet stored
+	nextSlot uint32                     // last slot handed out
+	pending  map[string]uint32          // slots handed out to objects not yet stored
 	scopes   map[string][]store.TEScope // tracked entity -> pull scopes fetched in full (store.TEScopes)
 	store    *store.Store
 	payloads payloadCache  // decoded payloads, by version (payloads.go)
