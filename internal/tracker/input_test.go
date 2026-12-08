@@ -275,25 +275,36 @@ func TestSearchesUseOnlyReadableAttributes(t *testing.T) {
 	f := newInputFixture(t)
 	nurse := f.viewer()
 	both := f.viewer(func(l *access.List) { l.Programs[inProgB] = access.Perm{Read: true} })
-	events := func(v *Viewer, filter string) int {
-		res, apiErr := f.ix.Search(v, "events", url.Values{"program": {inProgA}, "orgUnit": {inOU}, "filterAttributes": {filter}})
+	events := func(v *Viewer, program, filter string) int {
+		q := url.Values{"orgUnit": {inOU}, "filterAttributes": {filter}}
+		if program != "" {
+			q.Set("program", program)
+		}
+		res, apiErr := f.ix.Search(v, "events", q)
 		if apiErr != nil {
 			t.Fatal(apiErr)
 		}
 		return len(res.Items)
 	}
-	if n := events(both, inAttrB+":eq:z"); n != 1 {
+	// With program A, a filter on program B's attribute is refused for everyone, as
+	// 2.43.3 refuses it (FINDINGS #61); without a program it matches only for a user
+	// who may read it.
+	for _, v := range []*Viewer{nurse, both} {
+		_, apiErr := f.ix.Search(v, "events", url.Values{"program": {inProgA}, "orgUnit": {inOU}, "filterAttributes": {inAttrB + ":eq:z"}})
+		if apiErr == nil || apiErr.Status != 400 || apiErr.Code != "E1003" {
+			t.Errorf("program A filtered on program B's attribute: %v, want 400 E1003", apiErr)
+		}
+	}
+	if n := events(both, "", inAttrB+":eq:z"); n != 1 {
 		t.Errorf("with program B: %d events, want 1", n)
 	}
-	if n := events(nurse, inAttrB+":eq:z"); n != 0 {
+	if n := events(nurse, "", inAttrB+":eq:z"); n != 0 {
 		t.Errorf("without program B: %d events match program B's attribute, want 0", n)
 	}
-	if n := events(nurse, inAttrA+":eq:x"); n != 2 {
+	if n := events(nurse, inProgA, inAttrA+":eq:x"); n != 2 {
 		t.Errorf("a readable attribute: %d events, want 2", n)
 	}
-	// With program A, an order on program B's attribute is refused for everyone, as
-	// 2.43.3 refuses it (FINDINGS #61). Without a program, people sort by it only for a
-	// user who may read it.
+	// The same for an order on people.
 	for _, v := range []*Viewer{nurse, both} {
 		_, apiErr := f.ix.Search(v, "trackedEntities", url.Values{"program": {inProgA}, "orgUnits": {inOU},
 			"order": {inAttrB + ":desc"}, "fields": {"trackedEntity"}})

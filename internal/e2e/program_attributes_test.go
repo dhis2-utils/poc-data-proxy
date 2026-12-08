@@ -40,5 +40,22 @@ func TestListRefusesAnotherProgramsAttribute(t *testing.T) {
 		if st, body := a.do("GET", list+"filter="+fc.AttrTBID+":like:TB&order="+fc.AttrFirstName+":asc", nil); st != 200 {
 			t.Errorf("online %v, a filter on the program's own attribute: %d %.300s", online, st, body)
 		}
+		// Event lists filtered on the person's attributes (Android's filterAttributes):
+		// 2.43.3 refuses another program's attribute the same way (synthetic, 8 December).
+		// Offline only: the test central lists no tracker program's events; the live
+		// oracle checks central.
+		if online {
+			continue
+		}
+		events := "/api/tracker/events?program=" + fc.Program + "&orgUnit=" + fc.Facility + "&fields=event&filterAttributes="
+		st, body := a.do("GET", events+fc.AttrHIVID+":eq:HIV-1", nil)
+		want := "Tracked entity attribute '" + fc.AttrHIVID + "' cannot be used to filter, it is not an attribute of program '" +
+			fc.Program + "' or its tracked entity type."
+		if st != 400 || !strings.Contains(string(body), want) || !strings.Contains(string(body), "E1003") {
+			t.Errorf("online %v, events filtered on another program's attribute: %d %.300s", online, st, body)
+		}
+		if st, body := a.do("GET", events+fc.AttrTBID+":like:TB", nil); st != 200 {
+			t.Errorf("online %v, events filtered on the program's own attribute: %d %.300s", online, st, body)
+		}
 	}
 }
