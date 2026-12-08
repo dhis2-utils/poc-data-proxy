@@ -39,6 +39,8 @@ type generated struct {
 	byProgram   [][]int32     // program -> enrollment indexes, in order
 	mu          sync.Mutex
 	filtered    map[string][]int32 // listings with updatedAfter or enrollmentStatus, by query
+	touched     map[int]string     // person index -> updatedAt, for people changed after generation (Touch)
+	newest      string             // the newest update time, a Touch included
 }
 
 func GenProgram(p int) string       { return fmt.Sprintf("GenPrg%05d", p) }
@@ -57,7 +59,8 @@ func (c *Central) Generate(s Scale) {
 	s.Programs, s.Years = max(s.Programs, 1), max(s.Years, 1)
 	s.TEs, s.Enrollments = max(s.TEs, 1), max(s.Enrollments, 1)
 	g := &generated{Scale: s, start: time.Duration(s.Years) * 365 * 24 * time.Hour,
-		updatedAt: c.now(), byProgram: make([][]int32, s.Programs), filtered: map[string][]int32{}}
+		updatedAt: c.now(), byProgram: make([][]int32, s.Programs), filtered: map[string][]int32{}, touched: map[int]string{}}
+	g.newest = g.updatedAt
 	g.base, _ = time.Parse("2006-01-02T15:04:05.000", g.updatedAt)
 	g.span = g.start
 	for j := 0; j < s.Enrollments; j++ {
@@ -139,8 +142,28 @@ func spread(j, seed int) float64 {
 	return float64(h%10000) / 10000
 }
 
-// teUpdated is a person's last change: the newest of their enrollments'.
+// Touch changes n of the generated people on central now, spread evenly over them,
+// as an edit of a person's attributes on central would: their updatedAt moves on, and
+// their enrollments stay as they were. Call it between syncs.
+func (c *Central) Touch(n int) {
+	c.mu.Lock()
+	g := c.gen
+	c.mu.Unlock()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := c.now()
+	for k := 0; k < n && k < g.TEs; k++ {
+		g.touched[k*g.TEs/n] = now
+	}
+	g.newest = now
+	clear(g.filtered)
+}
+
+// teUpdated is a person's last change: the newest of their enrollments', or a Touch.
 func (g *generated) teUpdated(i int) string {
+	if t, ok := g.touched[i]; ok {
+		return t
+	}
 	out := ""
 	for j := i; j < g.Enrollments; j += g.TEs {
 		out = max(out, g.enrollmentUpdated(j))
@@ -262,7 +285,7 @@ func (g *generated) listTEs(w http.ResponseWriter, r *http.Request) bool {
 	if ou == "" {
 		ou = q.Get("orgUnit")
 	}
-	if ou != Facility || (q.Get("updatedAfter") != "" && q.Get("updatedAfter") >= g.updatedAt) {
+	if ou != Facility || (q.Get("updatedAfter") != "" && q.Get("updatedAfter") >= g.newest) {
 		total = 0
 	}
 	idsOnly := strings.HasPrefix(q.Get("fields"), "trackedEntity,updatedAt") || q.Get("fields") == "trackedEntity"
