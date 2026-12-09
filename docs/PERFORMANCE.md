@@ -114,6 +114,17 @@ Every confirmed save was read back (2 614–2 707 a run); one request failed in 
 - **Rendering** reads payloads in batches, copies only their top level, and keeps decoded payloads (4 096, keyed by uid and nonce, so a rewritten object always misses).
 - **Writes** are serialised in the hub (one write lock), prepared once, and synced at each commit.
 
+## Pulling people enrolled in several programs (2026-12-08)
+
+Since FINDINGS.md #60, each program's pull fetches a person who changed on central, so a person enrolled in two programs at the facility is fetched twice, once with each program's attributes; before, the second program's pull skipped them and missed changes to its attributes. Measured with `internal/perf.TestPullAfterChanges` at the HC IV size (300 000 people, 500 000 enrollments, 1.2 million events; `HUB_PERF_SCALE=300000,500000,1200000`), in the sandbox, one run each: after the first pull, 3 000 people change on central (about a busy HC IV's saves in a day, `HUB_PERF_CHANGED`), and the next pull is counted. In the generated data two people in three are enrolled in two programs.
+
+| | People fetched | Fetch requests | Fetched | Pull |
+|---|---|---|---|---|
+| Before #60 | 3 000 | 60 | 15.9 MB | 24.9 s |
+| With #60 | 5 000 | 102 | 24.2 MB | 33.6 s |
+
+The cost is one fetch per changed person per further program at the facility: here 8 MB and 42 requests of 50 people more per 3 000 changes, against 256 MB of listings in the same pull. The listings are this large only in the generated data, where every active enrollment carries the generation time and so falls in the day the hub re-reads (W1); they were the same in both runs. Central's database time for these fetches was not measured; on a real central the listings are small, so the fetches are a larger share of an incremental pull than here.
+
 ## A device's full download
 
 eRegisters downloads every person of every program, 50 per page, with no limit (docs/FINDINGS.md); Android Capture stops at 500 per program by default. `internal/perf.TestFullDownload` does the same against an offline hub, 6 programs, in process on a development machine (unconstrained; a Pi is several times slower):
