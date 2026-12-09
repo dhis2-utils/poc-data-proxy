@@ -1109,7 +1109,7 @@ func (c *Central) listTEs(w http.ResponseWriter, r *http.Request, u *User) {
 		if byType && o["orgUnit"] != q.Get("orgUnits") {
 			continue // registered elsewhere
 		}
-		if !byType && (c.owner(uid) != q.Get("orgUnits") || !c.canRead(u, uid)) {
+		if !byType && (c.owner(uid, q.Get("program")) != q.Get("orgUnits") || !c.canRead(u, uid, q.Get("program"))) {
 			continue // owned elsewhere for the program, or protected from this user
 		}
 		te := deepCopy(o)
@@ -1162,7 +1162,7 @@ func (c *Central) listTEs(w http.ResponseWriter, r *http.Request, u *User) {
 		}
 		te["enrollments"] = enrs
 		te["relationships"] = []any{}
-		te["programOwners"] = []any{tracker.M{"orgUnit": c.owner(uid), "trackedEntity": uid, "program": q.Get("program")}}
+		te["programOwners"] = []any{tracker.M{"orgUnit": c.owner(uid, q.Get("program")), "trackedEntity": uid, "program": q.Get("program")}}
 		tes = append(tes, te)
 	}
 	c.mu.Unlock()
