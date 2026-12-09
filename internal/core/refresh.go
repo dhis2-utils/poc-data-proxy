@@ -85,7 +85,11 @@ func (h *Hub) FetchMe(ctx context.Context, auth central.Auth) (*Me, error) {
 	return me, err
 }
 
-// FetchAccess builds a user's access list (spec 8.1).
+// FetchAccess builds a user's access list (spec 8.1). It asks central about the
+// catalog's programs only, so refresh the catalog first: an online login adds the
+// user's programs (AddUserPrograms) before its access refresh, and the hourly cycle
+// runs RefreshCatalog before each user's (sync.refreshAccess). A program missing
+// from the catalog is missing from the list until the next refresh.
 func (h *Hub) FetchAccess(ctx context.Context, auth central.Auth) (*access.List, error) {
 	me, err := h.FetchMe(ctx, auth)
 	if err != nil {
@@ -464,13 +468,7 @@ func (h *Hub) RefreshCatalog(ctx context.Context) error {
 	if !complete {
 		cat.Merge(h.Catalog())
 	}
-	// Assigning a program to an org unit changes no lastUpdated on central, so the
-	// metadata check cannot see it; a change in the facility's programs moves the
-	// metadata cutoff here (core/metadata.go).
-	if before := h.Catalog(); before != nil && !slices.Equal(sortedIDs(before.ProgramIDs()), sortedIDs(cat.ProgramIDs())) {
-		h.MetadataChanged("the facility's programs changed")
-	}
-	if uerr := h.UpdateRuntime(func(rt *Runtime) { rt.Catalog = cat }); uerr != nil {
+	if uerr := h.setCatalog(cat); uerr != nil {
 		return uerr
 	}
 	// The country's settings from the Facility Hub app (facility-hub-config).
@@ -561,8 +559,21 @@ func (h *Hub) AddUserPrograms(ctx context.Context, auth central.Auth) {
 	before := len(cat.Programs)
 	cat.Merge(uc)
 	if len(cat.Programs) > before {
-		h.UpdateRuntime(func(rt *Runtime) { rt.Catalog = &cat })
+		h.setCatalog(&cat)
 	}
+}
+
+// setCatalog installs a new catalog: every change to the facility's programs goes
+// through here, from the hourly refresh and from a login. Assigning a program to an
+// org unit changes no lastUpdated on central, so the metadata check cannot see it; a
+// change in the facility's programs moves the metadata cutoff here (core/metadata.go).
+// A login that adds a program moves it too: the hourly refresh after it finds the
+// program already held.
+func (h *Hub) setCatalog(cat *access.Catalog) error {
+	if before := h.Catalog(); before != nil && !slices.Equal(sortedIDs(before.ProgramIDs()), sortedIDs(cat.ProgramIDs())) {
+		h.MetadataChanged("the facility's programs changed")
+	}
+	return h.UpdateRuntime(func(rt *Runtime) { rt.Catalog = cat })
 }
 
 // FetchCatalog derives the cached programs: tracker programs assigned to the facility

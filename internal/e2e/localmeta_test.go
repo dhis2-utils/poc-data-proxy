@@ -84,6 +84,40 @@ func TestMetadataFromHubWhileOnline(t *testing.T) {
 	}
 }
 
+// A program newly visible at the facility moves the metadata cutoff, also when a
+// login adds it to the catalog before the hourly refresh: the hourly refresh then
+// finds the catalog already holding it and sees no change, so copies made before the
+// program came would stay current for everyone.
+func TestProgramAddedAtLoginMovesTheCutoff(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	a := e.web("nurse_a")
+	a.login()
+	for _, u := range e.central.Users {
+		u.NoProgramMeta = true
+	}
+	if err := e.app.Hub.RefreshCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.app.Hub.Catalog().Programs); n != 0 {
+		t.Fatalf("with no program shared, the catalog holds %d programs", n)
+	}
+	_, before := e.app.Hub.MetadataTimes()
+
+	time.Sleep(10 * time.Millisecond)
+	e.central.Users["nurse_a"].NoProgramMeta = false // shared with her, not with the hub's account
+	a.login()
+	if err := e.app.Hub.RefreshCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.app.Hub.Catalog().Programs[fc.Program]; !ok {
+		t.Fatal("the program shared with nurse_a is not in the catalog")
+	}
+	if _, after := e.app.Hub.MetadataTimes(); after == before {
+		t.Errorf("the metadata cutoff stayed at %s after a program came to the facility", before)
+	}
+}
+
 // eRegisters asks /api/me for its org units with their programs
 // (organisationUnits[id,name,path,programs[id,name],...]). The copy of /api/me kept at
 // login names each org unit by id only, so it cannot give those fields; answered from
