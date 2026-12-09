@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dhis2/facility-hub/internal/access"
 	"github.com/dhis2/facility-hub/internal/store"
 )
 
@@ -553,6 +554,9 @@ func (ix *Index) searchTEs(v *Viewer, q url.Values, program string) (*plan, *API
 	if err != nil {
 		return nil, err
 	}
+	if err := checkProgramAttributes(v.Catalog, program, filters, q.Get("order")); err != nil {
+		return nil, err
+	}
 	status := cmp.Or(q.Get("enrollmentStatus"), q.Get("programStatus"))
 	if status != "" && program == "" {
 		return nil, badRequest("`program` must be defined when `enrollmentStatus` is specified")
@@ -908,6 +912,9 @@ func (ix *Index) searchEvents(v *Viewer, q url.Values, program string) (*plan, *
 	if err != nil {
 		return nil, err
 	}
+	if err := checkProgramAttributes(v.Catalog, program, attrFilters, ""); err != nil {
+		return nil, err
+	}
 	if err := ix.attrSQL(v, w, attrFilters, "ev.te_uid"); err != nil {
 		return nil, err
 	}
@@ -991,4 +998,57 @@ func withoutPage(q url.Values) string {
 		}
 	}
 	return c.Encode()
+}
+
+// checkProgramAttributes refuses a person list with a program whose filter or order,
+// or an event list with a program whose filterAttributes, names an attribute that is
+// neither the program's nor its tracked entity type's.
+// DHIS2 2.43.3 refuses these (400, E1003; the filter is checked before the order);
+// 2.42.7.1 answered them, filtering on values the program does not hold. The hub
+// refuses them on every version (decided 8 December 2026). Attributes the catalog does
+// not know are left to the filter's own checks.
+func checkProgramAttributes(c *access.Catalog, program string, filters []valueFilter, order string) *APIError {
+	if c == nil || program == "" || c.Programs[program] == nil {
+		return nil
+	}
+	p := c.Programs[program]
+	allowed := map[string]bool{}
+	for _, a := range p.Attributes {
+		allowed[a.ID] = true
+	}
+	for _, a := range c.TETAttributes[p.TET] {
+		allowed[a.ID] = true
+	}
+	known := func(uid string) bool {
+		if c.TypeAttributes[uid] {
+			return true
+		}
+		for _, attrs := range c.TETAttributes {
+			if slices.ContainsFunc(attrs, func(a access.AttrMeta) bool { return a.ID == uid }) {
+				return true
+			}
+		}
+		for _, pm := range c.Programs {
+			if slices.ContainsFunc(pm.Attributes, func(a access.AttrMeta) bool { return a.ID == uid }) {
+				return true
+			}
+		}
+		return false
+	}
+	refuse := func(uid, what string) *APIError {
+		return &APIError{Status: 400, Code: "E1003", Message: fmt.Sprintf("Tracked entity attribute '%s' cannot be used to %s, "+
+			"it is not an attribute of program '%s' or its tracked entity type.", uid, what, program)}
+	}
+	for _, f := range filters {
+		if !allowed[f.uid] && known(f.uid) {
+			return refuse(f.uid, "filter")
+		}
+	}
+	for _, o := range splitList(order) {
+		f, _, _ := strings.Cut(o, ":")
+		if f = strings.TrimSpace(f); valueOrder(f) && !allowed[f] && known(f) {
+			return refuse(f, "order by")
+		}
+	}
+	return nil
 }

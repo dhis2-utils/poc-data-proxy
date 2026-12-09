@@ -65,6 +65,45 @@ var (
 
 func isTrackerProgram(p string) bool { _, ok := programAttributes[p]; return ok }
 
+// otherProgramsAttribute is 2.43.3's refusal of a person list with a program that is
+// filtered or ordered by another program's attribute (the filter is checked first),
+// or "" when there is none. The test central otherwise ignores filter and order.
+func otherProgramsAttribute(q url.Values) string {
+	program := q.Get("program")
+	if program == "" {
+		return ""
+	}
+	mine := append(slices.Clone(tetAttributes), programAttributes[program]...)
+	other := func(uid string) bool {
+		if slices.Contains(mine, uid) {
+			return false
+		}
+		for _, attrs := range programAttributes {
+			if slices.Contains(attrs, uid) {
+				return true
+			}
+		}
+		return false
+	}
+	msg := func(uid, what string) string {
+		return "Tracked entity attribute '" + uid + "' cannot be used to " + what +
+			", it is not an attribute of program '" + program + "' or its tracked entity type."
+	}
+	for _, raw := range q["filter"] {
+		for _, f := range strings.Split(raw, ",") {
+			if uid, _, _ := strings.Cut(f, ":"); other(uid) {
+				return msg(uid, "filter")
+			}
+		}
+	}
+	for _, o := range strings.Split(q.Get("order"), ",") {
+		if uid, _, _ := strings.Cut(o, ":"); other(strings.TrimSpace(uid)) {
+			return msg(strings.TrimSpace(uid), "order by")
+		}
+	}
+	return ""
+}
+
 // attributesFor are the values of te's attributes central shows: with typeToo the
 // person type's, and program's own when program is given. A person read without a
 // program carries the type's; read for a program, the program's too; an enrollment
@@ -1066,6 +1105,10 @@ func (c *Central) listTEs(w http.ResponseWriter, r *http.Request, u *User) {
 	byType := q.Get("program") == "" && q.Get("trackedEntityType") == TET // registered here, no enrollments
 	if !byType && (!isTrackerProgram(q.Get("program")) || !u.ProgramRead) {
 		webMessage(w, 400, "Program is specified but does not exist", "E1003")
+		return
+	}
+	if msg := otherProgramsAttribute(q); msg != "" {
+		webMessage(w, 400, msg, "E1003")
 		return
 	}
 	page, _ := strconv.Atoi(q.Get("page"))

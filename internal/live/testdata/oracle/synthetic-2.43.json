@@ -1,14 +1,14 @@
 {
   "syn_admin": {
-    "match": 52,
+    "match": 60,
     "refused": 104
   },
   "syn_clerk": {
-    "match": 70,
+    "match": 87,
     "refused": 73
   },
   "syn_district": {
-    "match": 54,
+    "match": 62,
     "refused": 104
   },
   "syn_mx00": {
@@ -16,23 +16,23 @@
     "refused": 166
   },
   "syn_mx01": {
-    "match": 74,
+    "match": 94,
     "refused": 69
   },
   "syn_mx02": {
-    "match": 97,
+    "match": 114,
     "refused": 42
   },
   "syn_mx03": {
-    "match": 71,
+    "match": 88,
     "refused": 72
   },
   "syn_mx04": {
-    "match": 47,
+    "match": 65,
     "refused": 99
   },
   "syn_mx05": {
-    "match": 49,
+    "match": 67,
     "refused": 99
   },
   "syn_mx06": {
@@ -40,7 +40,7 @@
     "refused": 166
   },
   "syn_mx07": {
-    "match": 54,
+    "match": 62,
     "refused": 104
   },
   "syn_mx08": {
@@ -72,11 +72,11 @@
     "refused": 171
   },
   "syn_mx15": {
-    "match": 80,
+    "match": 90,
     "refused": 73
   },
   "syn_mx16": {
-    "match": 73,
+    "match": 90,
     "refused": 73
   },
   "syn_mx17": {
@@ -84,7 +84,7 @@
     "refused": 166
   },
   "syn_mx18": {
-    "match": 47,
+    "match": 65,
     "refused": 99
   },
   "syn_mx19": {
@@ -92,7 +92,7 @@
     "refused": 166
   },
   "syn_mx20": {
-    "match": 30,
+    "match": 39,
     "refused": 130
   },
   "syn_mx21": {
@@ -100,7 +100,7 @@
     "refused": 166
   },
   "syn_mx22": {
-    "match": 74,
+    "match": 91,
     "refused": 72
   },
   "syn_mx23": {
@@ -116,23 +116,23 @@
     "refused": 166
   },
   "syn_mx26": {
-    "match": 30,
+    "match": 39,
     "refused": 130
   },
   "syn_mx27": {
-    "match": 73,
+    "match": 90,
     "refused": 73
   },
   "syn_mx28": {
-    "match": 73,
+    "match": 90,
     "refused": 73
   },
   "syn_nurse": {
-    "match": 117,
+    "match": 142,
     "refused": 2
   },
   "syn_nurse_twin": {
-    "match": 117,
+    "match": 142,
     "refused": 2
   },
   "syn_outsider": {
@@ -140,11 +140,11 @@
     "refused": 171
   },
   "syn_restricted": {
-    "match": 116,
+    "match": 141,
     "refused": 3
   },
   "syn_searchless": {
-    "match": 116,
+    "match": 141,
     "refused": 3
   }
 }

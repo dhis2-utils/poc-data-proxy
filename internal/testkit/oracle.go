@@ -297,9 +297,14 @@ func judge(truth *Truth, q Query, user string, cStatus int, cBody []byte, hStatu
 	hItems, herr := items(q, hBody)
 	cItems, cerr := items(q, cBody)
 	switch {
-	case hStatus == 503 || hStatus == 401 || hStatus == 403:
+	case hStatus == 400 && cStatus == 400:
+		o.Verdict = Match // both refuse the request
+		return o
+	case hStatus == 503 || hStatus == 401 || hStatus == 403 || hStatus == 400 && cStatus == 200:
 		// The hub refuses: safe. Where central shows this user facility data, it is a
-		// coverage gap; the detail says why the hub refused.
+		// coverage gap; the detail says why the hub refused. A 400 where central answers:
+		// the hub refuses what this version of central still answers (person lists
+		// filtered by another program's attribute, refused from 2.43.3).
 		o.Verdict = Refused
 		var msg struct {
 			Message string `json:"message"`
