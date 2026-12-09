@@ -1,150 +1,150 @@
 {
   "syn_admin": {
     "match": 45,
-    "refused": 123
+    "refused": 125
   },
   "syn_clerk": {
     "match": 62,
-    "refused": 103
+    "refused": 105
   },
   "syn_district": {
     "match": 47,
-    "refused": 123
+    "refused": 125
   },
   "syn_mx00": {
     "match": 5,
-    "refused": 167
+    "refused": 169
   },
   "syn_mx01": {
     "match": 64,
-    "refused": 104
+    "refused": 106
   },
   "syn_mx02": {
     "match": 80,
-    "refused": 82
+    "refused": 84
   },
   "syn_mx03": {
     "match": 63,
-    "refused": 102
+    "refused": 104
   },
   "syn_mx04": {
     "match": 44,
-    "refused": 124
+    "refused": 126
   },
   "syn_mx05": {
     "match": 46,
-    "refused": 124
+    "refused": 126
   },
   "syn_mx06": {
     "match": 5,
-    "refused": 167
+    "refused": 169
   },
   "syn_mx07": {
     "match": 47,
-    "refused": 123
+    "refused": 125
   },
   "syn_mx08": {
     "match": 5,
-    "refused": 167
+    "refused": 169
   },
   "syn_mx09": {
     "match": 5,
-    "refused": 167
+    "refused": 169
   },
   "syn_mx10": {
     "match": 0,
-    "refused": 172
+    "refused": 174
   },
   "syn_mx11": {
     "match": 0,
-    "refused": 172
+    "refused": 174
   },
   "syn_mx12": {
     "match": 0,
-    "refused": 172
+    "refused": 174
   },
   "syn_mx13": {
     "match": 0,
-    "refused": 172
+    "refused": 174
   },
   "syn_mx14": {
     "match": 0,
-    "refused": 172
+    "refused": 174
   },
   "syn_mx15": {
     "match": 66,
-    "refused": 102
+    "refused": 104
   },
   "syn_mx16": {
     "match": 65,
-    "refused": 103
+    "refused": 105
   },
   "syn_mx17": {
     "match": 5,
-    "refused": 167
+    "refused": 169
   },
   "syn_mx18": {
     "match": 44,
-    "refused": 124
+    "refused": 126
   },
   "syn_mx19": {
     "match": 5,
-    "refused": 167
+    "refused": 169
   },
   "syn_mx20": {
     "match": 28,
-    "refused": 144
+    "refused": 146
   },
   "syn_mx21": {
     "match": 5,
-    "refused": 167
+    "refused": 169
   },
   "syn_mx22": {
     "match": 66,
-    "refused": 102
+    "refused": 104
   },
   "syn_mx23": {
     "match": 5,
-    "refused": 167
+    "refused": 169
   },
   "syn_mx24": {
     "match": 5,
-    "refused": 167
+    "refused": 169
   },
   "syn_mx25": {
     "match": 5,
-    "refused": 167
+    "refused": 169
   },
   "syn_mx26": {
     "match": 28,
-    "refused": 144
+    "refused": 146
   },
   "syn_mx27": {
     "match": 65,
-    "refused": 103
+    "refused": 105
   },
   "syn_mx28": {
     "match": 65,
-    "refused": 103
+    "refused": 105
   },
   "syn_nurse": {
-    "match": 120,
+    "match": 122,
     "refused": 41
   },
   "syn_nurse_twin": {
-    "match": 120,
+    "match": 122,
     "refused": 41
   },
   "syn_outsider": {
     "match": 0,
-    "refused": 172
+    "refused": 174
   },
   "syn_restricted": {
-    "match": 119,
+    "match": 121,
     "refused": 42
   },
   "syn_searchless": {
-    "match": 119,
+    "match": 121,
     "refused": 42
   }
 }
