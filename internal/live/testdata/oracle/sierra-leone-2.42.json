@@ -1,14 +1,14 @@
 {
   "hsl_admin": {
-    "match": 21,
+    "match": 23,
     "refused": 100
   },
   "hsl_clerk": {
-    "match": 41,
+    "match": 43,
     "refused": 79
   },
   "hsl_district": {
-    "match": 22,
+    "match": 24,
     "refused": 100
   },
   "hsl_mx00": {
@@ -20,11 +20,11 @@
     "refused": 79
   },
   "hsl_mx02": {
-    "match": 61,
+    "match": 63,
     "refused": 56
   },
   "hsl_mx03": {
-    "match": 42,
+    "match": 44,
     "refused": 78
   },
   "hsl_mx04": {
@@ -40,7 +40,7 @@
     "refused": 122
   },
   "hsl_mx07": {
-    "match": 22,
+    "match": 24,
     "refused": 100
   },
   "hsl_mx08": {
@@ -72,11 +72,11 @@
     "refused": 126
   },
   "hsl_mx15": {
-    "match": 43,
+    "match": 45,
     "refused": 77
   },
   "hsl_mx16": {
-    "match": 43,
+    "match": 45,
     "refused": 79
   },
   "hsl_mx17": {
@@ -100,7 +100,7 @@
     "refused": 122
   },
   "hsl_mx22": {
-    "match": 44,
+    "match": 46,
     "refused": 78
   },
   "hsl_mx23": {
@@ -120,19 +120,19 @@
     "refused": 122
   },
   "hsl_mx27": {
-    "match": 43,
+    "match": 45,
     "refused": 79
   },
   "hsl_mx28": {
-    "match": 43,
+    "match": 45,
     "refused": 79
   },
   "hsl_nurse": {
-    "match": 111,
+    "match": 115,
     "refused": 3
   },
   "hsl_nurse_twin": {
-    "match": 111,
+    "match": 115,
     "refused": 3
   },
   "hsl_outsider": {
@@ -140,11 +140,11 @@
     "refused": 126
   },
   "hsl_restricted": {
-    "match": 110,
+    "match": 114,
     "refused": 4
   },
   "hsl_searchless": {
-    "match": 110,
+    "match": 114,
     "refused": 4
   }
 }
