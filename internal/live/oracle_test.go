@@ -655,12 +655,27 @@ func cuts(t *testing.T, e *tk.Env, kind, program string) []string {
 			times = append(times, x.UpdatedAt)
 		}
 	}
+	return watermarks(times)
+}
+
+// watermarks are the three cuts for a list's update times (one when it has none): a
+// time before them all, the median, and the newest. A median on the newest time
+// (records imported in the same millisecond) becomes the millisecond before it, so
+// the number of queries never depends on how the seed's times fell (TestWatermarksAreAlwaysThree).
+func watermarks(times []string) []string {
 	out := []string{"2000-01-01T00:00:00.000"}
-	if len(times) > 0 {
-		sort.Strings(times)
-		out = append(out, times[len(times)/2], times[len(times)-1])
+	if len(times) == 0 {
+		return out
 	}
-	return slices.Compact(out)
+	times = slices.Sorted(slices.Values(times))
+	median, newest := times[len(times)/2], times[len(times)-1]
+	if median == newest {
+		const layout = "2006-01-02T15:04:05.000"
+		if t, err := time.Parse(layout, newest); err == nil {
+			median = t.Add(-time.Millisecond).Format(layout)
+		}
+	}
+	return append(out, median, newest)
 }
 
 // samples picks values from the data for the query generator: a search attribute
