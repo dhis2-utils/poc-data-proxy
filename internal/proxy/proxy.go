@@ -163,12 +163,62 @@ func (p *Proxy) Localize(r *http.Request, res *Result) *Result {
 	}
 	// Absolute central URLs (pager nextPage, job locations, the app shell's
 	// <meta name="dhis2-base-url">) point clients past the hub; rewrite them to the hub.
-	if rewritable(out.Header.Get("Content-Type")) {
+	ct := out.Header.Get("Content-Type")
+	switch {
+	case strings.Contains(ct, "json"):
+		if !dataStoreRe.MatchString(r.URL.Path) {
+			out.Body = localizeLinks(out.Body, p.H.Central.BaseURLs(), Origin(r))
+		}
+	case strings.Contains(ct, "text/html"), strings.Contains(ct, "javascript"):
 		for _, base := range p.H.Central.BaseURLs() {
 			out.Body = bytes.ReplaceAll(out.Body, []byte(base), []byte(Origin(r)))
 		}
 	}
 	return &out
+}
+
+// linkFields are the JSON fields DHIS2 itself fills with links to its own address, from
+// the web API's source (2.42 and 2.43, 22 December 2026): pagers, metadata and schemas,
+// the tracker job's location, system info, the apps and their menu, and
+// staticContent's images. A link in any other field is what someone entered (a data
+// value, an attribute, a document's or an org unit's url): a client saves it as it
+// read it, and a link to this hub would be saved on central (review O-23).
+var linkFields = []string{"nextPage", "prevPage", "href", "apiEndpoint", "location", "contextPath", "instanceBaseUrl",
+	"baseUrl", "launchUrl", "pluginLaunchUrl", "defaultAction", "icon", "png"}
+
+// linkFieldRe matches such a field right before its string value. It cannot match
+// inside a value: the quotes there are escaped.
+var linkFieldRe = regexp.MustCompile(`"(?:` + strings.Join(linkFields, "|") + `)"\s*:\s*"$`)
+
+// dataStoreRe: the data stores hold the apps' own JSON, where any field is theirs.
+var dataStoreRe = regexp.MustCompile(`^/api/([0-9]{2}/)?(dataStore|userDataStore)(/|$)`)
+
+// localizeLinks points the links to central (bases) in body's linkFields at origin, and
+// leaves every other byte as central sent it. It looks for the address and then at the
+// field before it, so an answer without links costs no more than the search.
+func localizeLinks(body []byte, bases []string, origin string) []byte {
+	const fieldMax = 64 // the longest link field, with room for blanks
+	for _, base := range bases {
+		var out []byte
+		done := 0 // body up to here is in out
+		for at := 0; ; {
+			i := bytes.Index(body[at:], []byte(base))
+			if i < 0 {
+				break
+			}
+			i += at
+			at = i + len(base)
+			// The address ends here: another server's may begin the same.
+			if at < len(body) && bytes.IndexByte([]byte(`/?#"`), body[at]) >= 0 && linkFieldRe.Match(body[max(0, i-fieldMax):i]) {
+				out = append(append(out, body[done:i]...), origin...)
+				done = at
+			}
+		}
+		if done > 0 {
+			body = append(out, body[done:]...)
+		}
+	}
+	return body
 }
 
 // Origin is the scheme and host the client used to reach the hub.
@@ -186,10 +236,6 @@ func Write(w http.ResponseWriter, res *Result) {
 	}
 	w.WriteHeader(res.Status)
 	w.Write(res.Body)
-}
-
-func rewritable(ct string) bool {
-	return strings.Contains(ct, "json") || strings.Contains(ct, "text/html") || strings.Contains(ct, "javascript")
 }
 
 // cacheable: 200s and 404s. Clients probe optional data store keys, icons and logos

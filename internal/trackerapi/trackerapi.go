@@ -4,13 +4,12 @@
 package trackerapi
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"maps"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strconv"
@@ -96,7 +95,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer func() { <-largeImport }()
 	}
 
-	body = a.fillRefused(sess, r, body)
+	body = assignUIDs(r, a.fillRefused(sess, r, body))
 	// Online writes go to central even during an upgrade: central holds them, and
 	// what the hub learns from them comes back with the next pull. After an outage the
 	// hub keeps answering until its outbox is pushed (core.PassThrough).
@@ -212,33 +211,44 @@ func (a *API) storePersisted(userID int64, body []byte, status int, report []byt
 		return
 	}
 	a.H.NoteClientClock(userID, payload)
-	fillAssigned(payload, persisted)
 	if _, err := a.H.StoreCentral(userID, filterPayload(payload, persisted), core.Answer{From: core.Saved, Objects: persisted}); err != nil {
 		slog.Warn("store online write", "err", err)
 	}
 }
 
-// fillAssigned gives an object the client sent without a UID the one central assigned
-// (Capture registers a person with an enrollment that has none). Central's report
-// names the new UID but not which object it belongs to, so only a single one is
-// filled; otherwise the next pull brings them.
-func fillAssigned(payload tracker.M, persisted map[string]bool) {
-	sent, blank := map[string]bool{}, 0
-	for _, it := range tracker.Flatten(payload) {
-		sent[it.UID] = true
-		if it.UID == "" {
-			blank++
-		}
+// assignUIDs gives every object, and every note, that a client's save leaves without a
+// UID one of the hub's, before the save goes to central, which does the same on arrival
+// (Capture registers with an enrollment without one, and saves an event program's event
+// without one). When central's answer is lost, the hub keeps the save and sends it
+// again: with the UIDs central already has, that updates what it made, where new ones
+// made everything a second time (review O-07). Central's report names these UIDs, so
+// the client reads them as it would read central's own.
+func assignUIDs(r *http.Request, body []byte) []byte {
+	if r.Method != http.MethodPost || r.URL.Query().Get("importStrategy") == "DELETE" {
+		return body
 	}
-	var assigned []string
-	for uid, ok := range persisted {
-		if ok && !sent[uid] {
-			assigned = append(assigned, uid)
-		}
+	var p tracker.M
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber() // numbers reach central as the client wrote them
+	if dec.Decode(&p) != nil || dec.More() {
+		return body // central's to refuse
 	}
-	if blank == 1 && len(assigned) == 1 {
-		tracker.AssignUIDsWith(payload, func() string { return assigned[0] })
+	n := 0
+	next := func() string { n++; return tracker.NewUID() }
+	switch {
+	case strings.TrimSuffix(r.URL.Path, "/") == "/api/tracker":
+		tracker.AssignUIDsWith(p, next)
+	case noteRe.MatchString(r.URL.Path) && tracker.Str(p, "note") == "":
+		p["note"] = next()
 	}
+	if n == 0 {
+		return body
+	}
+	out, err := json.Marshal(p)
+	if err != nil {
+		return body
+	}
+	return out
 }
 
 // filterPayload keeps only persisted objects (flattened).
@@ -508,12 +518,10 @@ func (a *API) ServeGenerated(w http.ResponseWriter, r *http.Request) {
 		// answers, as it would once the probe notices central is gone (H5: a
 		// registration in the seconds after the link dropped got no ID). The answers
 		// are small: buffered to choose.
-		rec := httptest.NewRecorder()
-		a.Proxy.ServeHTTP(rec, r)
-		if !(rec.Code == http.StatusServiceUnavailable && rec.Header().Get(core.NeedsConnectionHeader) != "") {
-			maps.Copy(w.Header(), rec.Header())
-			w.WriteHeader(rec.Code)
-			w.Write(rec.Body.Bytes())
+		buf := newBufferedResponse()
+		a.Proxy.ServeHTTP(buf, r)
+		if !(buf.status == http.StatusServiceUnavailable && buf.header.Get(core.NeedsConnectionHeader) != "") {
+			buf.writeTo(w)
 			return
 		}
 	}

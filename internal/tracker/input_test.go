@@ -418,3 +418,94 @@ func TestNoTETReadHidesAndRefuses(t *testing.T) {
 		t.Errorf("with read access to the type: %v", out.Errors)
 	}
 }
+
+// The owners of a person name the programs they are in: only those the reader may read
+// are shown, and with a program only that one, also on the person at a relationship's
+// end. The hub keeps one list per person, from whoever read them last (review O-02).
+func TestProgramOwnersOnlyOfReadablePrograms(t *testing.T) {
+	f := newInputFixture(t)
+	owner := func(p string) any {
+		return M{"orgUnit": inOU, "trackedEntity": "TeOwner0001", "program": p}
+	}
+	central := func(uid, kind, program string, d M) *Obj {
+		return &Obj{UID: uid, Kind: kind, TE: "TeOwner0001", Program: program, OwnerOrgUnit: inOU, Origin: store.OriginCentral,
+			SyncState: store.SyncSynced, Data: d}
+	}
+	person := central("TeOwner0001", store.KindTrackedEntity, "", M{"trackedEntity": "TeOwner0001", "trackedEntityType": inTET,
+		"createdAt": "2026-11-01T00:00:00.000", "attributes": []any{}, "programOwners": []any{owner(inProgB)}})
+	person.TE, person.TET = "", inTET
+	end := M{"trackedEntity": M{"trackedEntity": "TeOwner0001", "programOwners": []any{owner(inProgA), owner(inProgB)}}}
+	link := central("RlOwner0001", store.KindRelationship, "", rel("RlOwner0001", inRelType, end, end))
+	link.TE = ""
+	f.put(person, link,
+		central("EnOwner000A", store.KindEnrollment, inProgA, M{"enrollment": "EnOwner000A", "program": inProgA, "status": "ACTIVE"}),
+		central("EnOwner000B", store.KindEnrollment, inProgB, M{"enrollment": "EnOwner000B", "program": inProgB, "status": "ACTIVE"}))
+	seen := map[uint32]bool{}
+	for _, uid := range []string{"TeOwner0001", "RlOwner0001", "EnOwner000A", "EnOwner000B"} {
+		seen[f.ix.Get(uid).Slot] = true
+	}
+	f.ix.PrepareVisibility(1, seen).Done(true)
+	programs := func(m any) []string {
+		var out []string
+		for _, x := range anyList(asM(m)["programOwners"]) {
+			out = append(out, Str(asM(x), "program"))
+		}
+		slices.Sort(out)
+		return out
+	}
+	both := func(l *access.List) { l.Programs[inProgB] = access.Perm{Read: true} }
+	for _, c := range []struct {
+		what    string
+		v       *Viewer
+		program string
+		want    []string
+	}{
+		{"nurse, program A", f.viewer(), inProgA, []string{inProgA}},
+		{"nurse, no program", f.viewer(), "", []string{inProgA}},
+		{"reader of both, program A", f.viewer(both), inProgA, []string{inProgA}},
+		{"reader of both, program B", f.viewer(both), inProgB, []string{inProgB}},
+		{"reader of both, no program", f.viewer(both), "", []string{inProgA, inProgB}},
+	} {
+		q := url.Values{"fields": {"trackedEntity,programOwners"}}
+		list := url.Values{"fields": q["fields"], "orgUnits": {inOU}, "trackedEntities": {"TeOwner0001"}}
+		if c.program != "" {
+			q.Set("program", c.program)
+			list.Set("program", c.program)
+		}
+		one, err := f.ix.GetOne(c.v, "trackedEntities", "TeOwner0001", q)
+		if err != nil || !slices.Equal(programs(one), c.want) {
+			t.Errorf("%s, one person: %v %v, want %v", c.what, programs(one), err, c.want)
+		}
+		res, err := f.ix.Search(c.v, "trackedEntities", list)
+		if err != nil || len(res.Items) != 1 || !slices.Equal(programs(res.Items[0]), c.want) {
+			t.Errorf("%s, list: %v %v, want %v", c.what, res, err, c.want)
+		}
+	}
+	nurse := f.viewer()
+	ends := func(what string, r any) {
+		for _, side := range []string{"from", "to"} {
+			if got := programs(asM(asM(r)[side])["trackedEntity"]); !slices.Equal(got, []string{inProgA}) {
+				t.Errorf("%s, %s: %v, want program A only", what, side, got)
+			}
+		}
+	}
+	one, err := f.ix.GetOne(nurse, "relationships", "RlOwner0001", url.Values{"fields": {"*"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ends("one relationship", one)
+	res, err := f.ix.Search(nurse, "relationships", url.Values{"trackedEntity": {"TeOwner0001"}, "fields": {"*"}})
+	if err != nil || len(res.Items) != 1 {
+		t.Fatal(res, err)
+	}
+	ends("the person's relationships", res.Items[0])
+	te, err := f.ix.GetOne(nurse, "trackedEntities", "TeOwner0001", url.Values{"fields": {"relationships[*]"}})
+	if err != nil || len(anyList(te["relationships"])) != 1 {
+		t.Fatal(te, err)
+	}
+	ends("under the person", anyList(te["relationships"])[0])
+	// The stored payload, shared between requests, is unchanged.
+	if got := programs(f.ix.Full(f.ix.Get("TeOwner0001"))); !slices.Equal(got, []string{inProgB}) {
+		t.Errorf("stored owners %v", got)
+	}
+}

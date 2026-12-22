@@ -433,7 +433,7 @@ func (ix *Index) Search(v *Viewer, collection string, q url.Values) (*Result, *A
 		render = func(o *Obj) M { return ix.RenderEvent(v, o, fields) }
 	case "relationships":
 		objs, err = ix.searchRelationships(v, q)
-		render = func(o *Obj) M { return shallow(ix.fullFor(v, o)) }
+		render = func(o *Obj) M { return ix.RenderRelationship(v, o) }
 	default:
 		return nil, NeedsConnection(collection)
 	}

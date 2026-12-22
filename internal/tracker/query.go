@@ -483,6 +483,40 @@ func (ix *Index) newestAttributes(v *Viewer, o *Obj, enrs []*Obj) []any {
 	return out
 }
 
+// readableOwners are the entries of a stored programOwners list this answer may show:
+// the programs the user may read, and with a program only that one, as central does
+// (DHIS2-22370). The hub keeps one list per person, from every user's reads, and
+// naming a program tells that the person is in it.
+func readableOwners(v *Viewer, list any, program string) []any {
+	out := []any{}
+	for _, x := range anyList(list) {
+		p := Str(asM(x), "program")
+		if p != "" && programReadable(v, p) && (program == "" || p == program) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// RenderRelationship renders a relationship. Each end is as central sent it to the
+// user who read it first, so the owners of an end's person are cut to the programs
+// this user may read.
+func (ix *Index) RenderRelationship(v *Viewer, o *Obj) M {
+	d := shallow(ix.fullFor(v, o))
+	for _, side := range []string{"from", "to"} {
+		te := asM(asM(d[side])["trackedEntity"])
+		if _, ok := te["programOwners"]; !ok {
+			continue
+		}
+		te = shallow(te)
+		te["programOwners"] = readableOwners(v, te["programOwners"], "")
+		end := shallow(asM(d[side]))
+		end["trackedEntity"] = te
+		d[side] = end
+	}
+	return d
+}
+
 func (ix *Index) RenderTE(v *Viewer, o *Obj, f *Fields, program string) M {
 	d := shallow(ix.fullFor(v, o))
 	if _, ok := d["attributes"]; ok {
@@ -505,14 +539,19 @@ func (ix *Index) RenderTE(v *Viewer, o *Obj, f *Fields, program string) M {
 		enrs = slices.DeleteFunc(enrs, func(e *Obj) bool { return e.Program != program })
 	}
 	sortObjs(enrs, "enrolledAt", nil)
-	if _, ok := d["programOwners"]; !ok || o.Origin == store.OriginLocal {
+	if f.Has("programOwners") {
 		owners := []any{}
+		if o.Origin != store.OriginLocal { // on a person saved here the list is the client's
+			owners = readableOwners(v, d["programOwners"], program)
+		}
+		// The hub holds an enrollment only while the facility owns it.
 		for _, e := range enrs {
-			owners = append(owners, M{"orgUnit": o.OwnerOrgUnit, "trackedEntity": o.UID, "program": e.Program})
+			if !slices.ContainsFunc(owners, func(x any) bool { return Str(asM(x), "program") == e.Program }) {
+				owners = append(owners, M{"orgUnit": e.OwnerOrgUnit, "trackedEntity": o.UID, "program": e.Program})
+			}
 		}
 		d["programOwners"] = owners
-	}
-	if !f.Has("programOwners") {
+	} else {
 		delete(d, "programOwners")
 	}
 	if f.Has("enrollments") {
@@ -587,7 +626,7 @@ func (ix *Index) renderRels(v *Viewer, uid string, _ *Fields) []any {
 	sortObjs(rels, "createdAt", nil)
 	out := []any{}
 	for _, r := range rels {
-		out = append(out, shallow(ix.fullFor(v, r)))
+		out = append(out, ix.RenderRelationship(v, r))
 	}
 	return out
 }
@@ -637,5 +676,5 @@ func (ix *Index) GetOne(v *Viewer, collection, uid string, q url.Values) (M, *AP
 	case store.KindEvent:
 		return fields.Project(ix.RenderEvent(v, o, fields)).(M), nil
 	}
-	return shallow(ix.fullFor(v, o)), nil
+	return ix.RenderRelationship(v, o), nil
 }

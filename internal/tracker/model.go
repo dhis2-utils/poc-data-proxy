@@ -422,7 +422,7 @@ func NewUID() string {
 }
 
 // AssignUIDs gives every object in a nested or flat payload that has no UID a new one,
-// as central does. Capture's registration payload has no enrollment UID.
+// and every note, as central does. Capture's registration payload has no enrollment UID.
 func AssignUIDs(payload M) { AssignUIDsWith(payload, NewUID) }
 
 // AssignUIDsWith is AssignUIDs with the UIDs from next.
@@ -431,17 +431,24 @@ func AssignUIDsWith(payload M, next func() string) {
 		if Str(m, key) == "" {
 			m[key] = next()
 		}
+		for _, n := range list(m, "notes") {
+			if Str(n, "note") == "" {
+				n["note"] = next()
+			}
+		}
 	})
 }
 
 // StripHubOwned removes from every object of a client's payload the fields the hub
 // keeps itself: the deleted and stub marks, which decide what is listed, and the
-// times and authors central sets (review R-02). Each object gets now, the hub's time
+// times and authors central sets (review R-02), and the program owners, which only
+// central decides: taken from a client they could make another facility's enrollment
+// stay on the hub. Each object gets now, the hub's time
 // of the save in central's zone, as its updatedAt, as an offline save does
 // (Importer.newObj): the copy always has a time until the next pull brings central's.
 func StripHubOwned(payload M, now string) {
 	eachObject(payload, func(m M, _ string) {
-		for _, k := range []string{"deleted", "hubStub", "createdAt", "createdBy", "updatedBy"} {
+		for _, k := range []string{"deleted", "hubStub", "createdAt", "createdBy", "updatedBy", "programOwners"} {
 			delete(m, k)
 		}
 		m["updatedAt"] = now

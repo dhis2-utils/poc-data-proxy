@@ -11,7 +11,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/dhis2/facility-hub/internal/access"
 	"github.com/dhis2/facility-hub/internal/store"
 	"github.com/dhis2/facility-hub/internal/tracker"
 )
@@ -54,10 +53,9 @@ type Answer struct {
 // (refusal.Supersedes), or a Saved or Discarded answer replaces it. Where central's
 // answer, not a client's save, holds an event's data values or a person's attributes,
 // the values it leaves out are gone on central and go here too: all data values, and
-// the attributes the answer covers (as Android's SDK does on download: those of
-// Program, or without one those of the person's type and enrolled programs). Central
-// leaves a cleared value out of its answer (checked on 2.42.7.1 and 2.43.2.1, 2
-// December 2026).
+// the attributes the answer covers (those of Program, or without one those of the
+// person's type). Central leaves a cleared value out of its answer (checked on
+// 2.42.7.1 and 2.43.2.1, 2 December 2026).
 //
 // A Saved answer also sends again what waited for the refused objects central now
 // took, and shares what it stored by the local rules (ShareByRules).
@@ -103,68 +101,55 @@ func persistedOnly(persisted map[string]bool) map[string]bool {
 	return out
 }
 
+// upsertCentral stores the objects of central's answer that are the facility's, each
+// decided by take, and shows userID all of them (StoreCentral).
 func (h *Hub) upsertCentral(userID int64, payload tracker.M, a Answer) ([]string, error) {
-	forceFacility := a.From == Pulled || a.From == Discarded
-	discarded := a.Objects // the refused copies a Saved or Discarded answer replaces
-	facility := h.Facility()
-	if facility == "" || !h.Store.Unlocked() {
+	if h.Facility() == "" || !h.Store.Unlocked() {
 		return nil, nil
 	}
-	items := tracker.Flatten(payload)
-	cat := h.Catalog()
-	// Everything the batch refers to, read in one go, with the payloads merges need.
-	var refs []string
-	for _, it := range items {
-		refs = append(refs, it.UID, it.TE, it.Enrollment, it.From.UID, it.To.UID)
-	}
-	known := h.Index.GetMany(slices.DeleteFunc(refs, func(u string) bool { return u == "" }))
-	// An online read with a narrow fields list leaves out the parents and program:
-	// they do not change, so the stored ones stay (review R-28).
-	var parents []string
-	for _, it := range items {
-		if old := known[it.UID]; old != nil && (it.TE == "" || it.Enrollment == "") {
-			it.TE, it.Enrollment = cmp.Or(it.TE, old.TE), cmp.Or(it.Enrollment, old.Enrollment)
-			parents = append(parents, it.TE, it.Enrollment)
+	u := h.newUpsert(payload, a)
+	for _, it := range u.items {
+		if tracker.ValidUID(it.UID) {
+			u.take(it)
 		}
 	}
-	maps.Copy(known, h.Index.GetMany(slices.DeleteFunc(parents, func(u string) bool { return u == "" })))
-	get := func(uid string) *tracker.Obj { return known[uid] }
-	var olds []*tracker.Obj
-	for _, it := range items {
-		if o := known[it.UID]; o != nil {
-			olds = append(olds, o)
-		}
+	if err := u.write(userID); err != nil {
+		return nil, err
 	}
-	fulls := h.Index.FullMany(olds)
-	batch := map[string]*tracker.Obj{}
-	owned := func(uid string) bool {
-		if o := batch[uid]; o != nil {
-			return true
+	var uids []string
+	for _, o := range u.objs {
+		if o.Kind != visibilityOnly {
+			h.Index.Put(o)
 		}
-		o := get(uid)
-		return o != nil && o.OwnerOrgUnit == facility
+		uids = append(uids, o.UID)
 	}
-	// Program owners as central reports them in this answer (programOwners), else as
-	// last known. An enrollment owned elsewhere is not the facility's, even when the
-	// person was registered or enrolled here: a user may have read it online through
-	// temporary ownership ("break the glass"), which must not outlive the connection.
-	owners := map[string]string{} // te|program -> org unit
-	for _, it := range items {
-		if it.Kind == store.KindTrackedEntity {
-			for _, po := range listOf(it.Data["programOwners"]) {
-				owners[it.UID+"|"+tracker.Str(po, "program")] = tracker.Str(po, "orgUnit")
-			}
-		}
+	wasLocal := slices.DeleteFunc(u.wasLocal, func(uid string) bool { return u.batch[uid].Kind == visibilityOnly })
+	if len(wasLocal) > 0 {
+		h.ShareByRules(wasLocal)
 	}
-	ownerOf := func(te, program string) string {
-		if ou, ok := owners[te+"|"+program]; ok {
-			return ou
-		}
-		return tracker.ProgramOwner(get(te), program)
-	}
-	stubbed := h.stubOld(items, get)
-	skipped := map[string]bool{}
-	var supersede []string // refused objects whose refusal central's version supersedes now
+	return uids, nil
+}
+
+// visibilityOnly is the kind of an object in upsert.objs of which only the user's
+// visibility is stored: the hub's copy stays as it is.
+const visibilityOnly = "visibility-only"
+
+// upsert is one answer from central on its way into the store.
+type upsert struct {
+	h        *Hub
+	a        Answer
+	facility string
+	items    []*tracker.Item
+	known    map[string]*tracker.Obj // held already: the items, and what they refer to
+	fulls    map[string]tracker.M    // full payloads of the items held already
+	owners   map[string]string       // te|program -> org unit, as this answer has it
+	stubbed  map[string]bool         // enrollments kept as stubs (tracker retention)
+
+	// What take decided.
+	batch     map[string]*tracker.Obj // the objects taken, as the hub will hold them
+	skipped   map[string]bool         // enrollments another facility owns
+	objs      []*tracker.Obj          // to store
+	supersede []string                // refused objects whose refusal central's version supersedes now
 	// Objects written on this hub that central's copy now replaces: pushed, and listed
 	// by this user's pull first. As local objects every user the hub's rules allow
 	// could read them; as central's, only users whose pull listed them. Pulls run per
@@ -172,153 +157,390 @@ func (h *Hub) upsertCentral(userID int64, payload tracker.M, a Answer) ([]string
 	// she was refused her own record (M2, PENDING.md item 30). They are shared by the
 	// rules once stored, as an online save is (ShareByRules); each user's own full
 	// pull then settles what central shows them.
-	var wasLocal []string
-	var objs []*tracker.Obj
-	for _, it := range items {
-		if !tracker.ValidUID(it.UID) {
+	wasLocal []string
+}
+
+// newUpsert reads everything the answer refers to in one go, with the payloads merges
+// need.
+func (h *Hub) newUpsert(payload tracker.M, a Answer) *upsert {
+	u := &upsert{h: h, a: a, facility: h.Facility(), items: tracker.Flatten(payload),
+		batch: map[string]*tracker.Obj{}, skipped: map[string]bool{}}
+	getMany := func(uids []string) map[string]*tracker.Obj {
+		return h.Index.GetMany(slices.DeleteFunc(uids, func(uid string) bool { return uid == "" }))
+	}
+	var refs []string
+	for _, it := range u.items {
+		refs = append(refs, it.UID, it.TE, it.Enrollment, it.From.UID, it.To.UID)
+	}
+	u.known = getMany(refs)
+	// An online read with a narrow fields list leaves out the parents and program:
+	// they do not change, so the stored ones stay (review R-28).
+	var parents []string
+	var olds []*tracker.Obj
+	for _, it := range u.items {
+		old := u.known[it.UID]
+		if old == nil {
 			continue
 		}
-		old := get(it.UID)
-		o := &tracker.Obj{UID: it.UID, Kind: it.Kind, Origin: store.OriginCentral, SyncState: store.SyncSynced,
-			OwnerOrgUnit: facility}
-		program, stage := tracker.Str(it.Data, "program"), tracker.Str(it.Data, "programStage")
-		if old != nil {
-			o.Slot = old.Slot
-			program, stage = cmp.Or(program, old.Program), cmp.Or(stage, old.Stage)
+		olds = append(olds, old)
+		if it.TE == "" || it.Enrollment == "" {
+			it.TE, it.Enrollment = cmp.Or(it.TE, old.TE), cmp.Or(it.Enrollment, old.Enrollment)
+			parents = append(parents, it.TE, it.Enrollment)
 		}
-		ou := tracker.Str(it.Data, "orgUnit")
-		switch it.Kind {
-		case store.KindTrackedEntity:
-			o.TET = tracker.Str(it.Data, "trackedEntityType")
-			ok := forceFacility || ou == facility
-			for _, po := range listOf(it.Data["programOwners"]) {
-				if tracker.Str(po, "orgUnit") == facility {
-					ok = true
-				}
-			}
-			if !ok {
-				continue
-			}
-		case store.KindEnrollment:
-			o.TE, o.Program = it.TE, program
-			if forceFacility {
-				break
-			}
-			if owner := ownerOf(it.TE, o.Program); (owner != "" && owner != facility) ||
-				(owner == "" && !(ou == facility || owned(it.TE))) {
-				skipped[it.UID] = true
-				continue
-			}
-		case store.KindEvent:
-			if stubbed[it.Enrollment] {
-				continue // under an enrollment kept as a stub (tracker retention)
-			}
-			o.TE, o.Enrollment = it.TE, it.Enrollment
-			o.Program, o.Stage = program, stage
-			if o.TE == "" {
-				if e := batch[o.Enrollment]; e != nil {
-					o.TE = e.TE
-				} else if e := get(o.Enrollment); e != nil {
-					o.TE = e.TE
-				}
-			}
-			if forceFacility {
-				break
-			}
-			// A tracker event is the facility's when its enrollment is: one at this
-			// facility of a person owned elsewhere (a referral, an event opened by
-			// breaking the glass) is central's to show, online only. An event program's
-			// event is the facility's when it is at the facility.
-			eventProgram := cat != nil && cat.Programs[o.Program] != nil && cat.Programs[o.Program].Event
-			if e := get(it.Enrollment); skipped[it.Enrollment] || (e != nil && e.OwnerOrgUnit != facility) ||
-				!(owned(it.Enrollment) || (eventProgram && ou == facility)) {
-				continue
-			}
-		case store.KindRelationship:
-			if !(forceFacility || owned(it.From.UID) || owned(it.To.UID)) {
-				continue
-			}
-		}
-		if old != nil {
-			if old.SyncState == store.SyncPending || (old.SyncState == store.SyncRejected && !discarded[old.UID] &&
-				!h.Refusals.Supersedes(old.UID, it.Data)) {
-				// Local version wins until pushed; only record that central showed it.
-				objs = append(objs, &tracker.Obj{UID: old.UID, Kind: "visibility-only", Slot: old.Slot})
-				batch[it.UID] = old
-				continue
-			}
-			if old.Deleted && old.SyncState == store.SyncSynced && it.Data["deleted"] == true {
-				// A tombstone stays as the hub dated it: a deletion on central cannot be
-				// undone, and a refusal closed on it (closeMoot, a discard) dates it the
-				// hub's now, so Android's next download marks the record deleted. Central's
-				// time of the deletion may be older than Android's last download from the
-				// hub, which then never marked it (the GitHub Windows runner, 23 November
-				// 2026, TestMootRefusalClosesItself).
-				objs = append(objs, &tracker.Obj{UID: old.UID, Kind: "visibility-only", Slot: old.Slot})
-				batch[it.UID] = old
-				continue
-			}
-			if old.SyncState == store.SyncSuperseded || (old.SyncState == store.SyncRejected && !discarded[old.UID]) {
-				// Central's version changed after the refusal: the hub's copy follows it,
-				// and the refusal stays open, superseded, until a hub manager resends or
-				// discards it (review R-22).
-				o.SyncState = store.SyncSuperseded
-				if old.SyncState == store.SyncRejected {
-					supersede = append(supersede, old.UID)
-				}
-			}
-			if old.Stub || it.Data["hubStub"] == true || old.SyncState == store.SyncRejected {
-				// A stub never merges: merging would keep the old fields or the stub mark.
-				// Nor does central's version of a refused object: the local data is what
-				// central refused.
-				o.Data = it.Data
-			} else {
-				full := fulls[old.UID]
-				if full == nil {
-					full = h.Index.Full(old)
-				}
-				o.Data = tracker.Merge(full, it.Data)
-				if a.From != Saved {
-					h.dropCleared(o.Data, it, a, items)
-				}
-				if old.SyncState == o.SyncState && old.OwnerOrgUnit == o.OwnerOrgUnit && reflect.DeepEqual(o.Data, full) {
-					// Nothing new: only the user's visibility. Rewriting every object of
-					// every online read wrote about 250 MB a minute on the Pis
-					// (docs/PERFORMANCE.md, History, 2026-10-27).
-					objs = append(objs, &tracker.Obj{UID: old.UID, Kind: "visibility-only", Slot: old.Slot})
-					batch[it.UID] = old
-					continue
-				}
-			}
-			if o.TET == "" {
-				o.TET = old.TET
-			}
-		} else {
-			o.Data = it.Data
-		}
-		o.UpdatedAt = tracker.Str(o.Data, "updatedAt")
-		if o.UpdatedAt == "" || o.Data["createdAt"] == nil {
-			// No times (an online read with a narrow fields list; a new object saved
-			// online has no createdAt, StoreCentral gives its updatedAt): stamp the
-			// hub's now, so the hub's copy carries a time until the next pull gives
-			// central's, and a full pull running meanwhile keeps the object visible
-			// to its author (S2).
-			now := h.CentralTime(time.Now())
-			if o.UpdatedAt == "" {
-				o.UpdatedAt, o.Data["updatedAt"] = now, now
-			}
-			if o.Data["createdAt"] == nil {
-				o.Data["createdAt"] = now
-			}
-		}
-		if old != nil && old.Origin == store.OriginLocal {
-			wasLocal = append(wasLocal, it.UID)
-		}
-		batch[it.UID] = o
-		objs = append(objs, o)
 	}
+	maps.Copy(u.known, getMany(parents))
+	u.fulls = h.Index.FullMany(olds)
+	u.owners = answerOwners(u.items)
+	u.stubbed = h.stubOld(u.items, func(uid string) *tracker.Obj { return u.known[uid] })
+	return u
+}
+
+// answerOwners are the program owners (te|program -> org unit) central reports in this
+// answer.
+func answerOwners(items []*tracker.Item) map[string]string {
+	owners := map[string]string{}
+	for _, it := range items {
+		if it.Kind == store.KindTrackedEntity {
+			for _, po := range listOf(it.Data["programOwners"]) {
+				// Without either (a narrow fields list) it says nothing about ownership.
+				if program, ou := tracker.Str(po, "program"), tracker.Str(po, "orgUnit"); program != "" && ou != "" {
+					owners[it.UID+"|"+program] = ou
+				}
+			}
+		}
+	}
+	return owners
+}
+
+// ownerOf is the org unit that owns the person in the program: as central reports it in
+// this answer, else as last known. An enrollment owned elsewhere is not the
+// facility's, even when the person was registered or enrolled here: a user may have
+// read it online through temporary ownership ("break the glass"), which must not
+// outlive the connection.
+func (u *upsert) ownerOf(te, program string) string {
+	if ou, ok := u.owners[te+"|"+program]; ok {
+		return ou
+	}
+	return tracker.ProgramOwner(u.known[te], program)
+}
+
+// owned reports whether the object is the facility's: taken from this answer, or held.
+func (u *upsert) owned(uid string) bool {
+	if u.batch[uid] != nil {
+		return true
+	}
+	o := u.known[uid]
+	return o != nil && o.OwnerOrgUnit == u.facility
+}
+
+// take decides what the hub keeps of one object of the answer.
+func (u *upsert) take(it *tracker.Item) {
+	old := u.known[it.UID]
+	o := u.object(it, old)
+	if !u.ofFacility(it, o) {
+		return
+	}
+	switch {
+	case old == nil:
+		o.Data = u.answer(nil, it)
+	case u.keepsHubCopy(it, old):
+		u.keep(old)
+		return
+	default:
+		u.followRefusal(o, old)
+		if !u.merge(o, it, old) {
+			u.keep(old)
+			return
+		}
+		o.TET = cmp.Or(o.TET, old.TET)
+	}
+	u.stampTimes(o)
+	if old != nil && old.Origin == store.OriginLocal {
+		u.wasLocal = append(u.wasLocal, it.UID)
+	}
+	u.batch[it.UID] = o
+	u.objs = append(u.objs, o)
+}
+
+// keep leaves the hub's copy as it is; only that central showed it to the user is
+// recorded.
+func (u *upsert) keep(old *tracker.Obj) {
+	u.objs = append(u.objs, &tracker.Obj{UID: old.UID, Kind: visibilityOnly, Slot: old.Slot})
+	u.batch[old.UID] = old
+}
+
+// object is the item as an object of the facility, without its data. What a narrow
+// answer leaves out comes from the hub's copy.
+func (u *upsert) object(it *tracker.Item, old *tracker.Obj) *tracker.Obj {
+	o := &tracker.Obj{UID: it.UID, Kind: it.Kind, Origin: store.OriginCentral, SyncState: store.SyncSynced,
+		OwnerOrgUnit: u.facility}
+	program, stage := tracker.Str(it.Data, "program"), tracker.Str(it.Data, "programStage")
+	if old != nil {
+		o.Slot = old.Slot
+		program, stage = cmp.Or(program, old.Program), cmp.Or(stage, old.Stage)
+	}
+	switch it.Kind {
+	case store.KindTrackedEntity:
+		o.TET = tracker.Str(it.Data, "trackedEntityType")
+	case store.KindEnrollment:
+		o.TE, o.Program = it.TE, program
+	case store.KindEvent:
+		o.TE, o.Enrollment = it.TE, it.Enrollment
+		o.Program, o.Stage = program, stage
+		if o.TE == "" {
+			if e := cmp.Or(u.batch[o.Enrollment], u.known[o.Enrollment]); e != nil {
+				o.TE = e.TE
+			}
+		}
+	}
+	return o
+}
+
+// ofFacility reports whether the hub stores the object: central scoped a pull to the
+// facility already, and what a manager discarded is the facility's; of an online read
+// or save, only what the facility owns.
+func (u *upsert) ofFacility(it *tracker.Item, o *tracker.Obj) bool {
+	if it.Kind == store.KindEvent && u.stubbed[it.Enrollment] {
+		return false // under an enrollment kept as a stub (tracker retention)
+	}
+	if u.a.From == Pulled || u.a.From == Discarded {
+		return true
+	}
+	here := tracker.Str(it.Data, "orgUnit") == u.facility
+	switch it.Kind {
+	case store.KindTrackedEntity:
+		owners := it.Data["programOwners"]
+		if held := u.known[it.UID]; u.a.From == Saved && held != nil {
+			owners = held.Data["programOwners"] // a save names none (tracker.StripHubOwned)
+		}
+		return here || slices.ContainsFunc(listOf(owners),
+			func(po tracker.M) bool { return tracker.Str(po, "orgUnit") == u.facility })
+	case store.KindEnrollment:
+		owner := u.ownerOf(it.TE, o.Program)
+		if owner == u.facility || (owner == "" && (here || u.owned(it.TE))) {
+			return true
+		}
+		u.skipped[it.UID] = true
+		return false
+	case store.KindEvent:
+		// A tracker event is the facility's when its enrollment is: one at this
+		// facility of a person owned elsewhere (a referral, an event opened by
+		// breaking the glass) is central's to show, online only. An event program's
+		// event is the facility's when it is at the facility.
+		if e := u.known[it.Enrollment]; u.skipped[it.Enrollment] || (e != nil && e.OwnerOrgUnit != u.facility) {
+			return false
+		}
+		cat := u.h.Catalog()
+		eventProgram := cat != nil && cat.Programs[o.Program] != nil && cat.Programs[o.Program].Event
+		return u.owned(it.Enrollment) || (eventProgram && here)
+	case store.KindRelationship:
+		return u.owned(it.From.UID) || u.owned(it.To.UID)
+	}
+	return true
+}
+
+// keepsHubCopy reports whether the hub's copy stays, whatever central's says.
+func (u *upsert) keepsHubCopy(it *tracker.Item, old *tracker.Obj) bool {
+	switch old.SyncState {
+	case store.SyncPending:
+		return true // until pushed
+	case store.SyncRejected:
+		// The refused copy an answer replaces is named in it (Saved, Discarded).
+		return !u.a.Objects[old.UID] && !u.h.Refusals.Supersedes(old.UID, it.Data)
+	case store.SyncSynced:
+		// A tombstone stays as the hub dated it: a deletion on central cannot be
+		// undone, and a refusal closed on it (closeMoot, a discard) dates it the
+		// hub's now, so Android's next download marks the record deleted. Central's
+		// time of the deletion may be older than Android's last download from the
+		// hub, which then never marked it (the GitHub Windows runner, 23 November
+		// 2026, TestMootRefusalClosesItself).
+		return old.Deleted && it.Data["deleted"] == true
+	}
+	return false
+}
+
+// followRefusal marks a copy whose refusal stays open: central's version changed after
+// the refusal, so the hub's copy follows it, and the refusal is superseded until a hub
+// manager resends or discards it (review R-22).
+func (u *upsert) followRefusal(o, old *tracker.Obj) {
+	refused := old.SyncState == store.SyncRejected && !u.a.Objects[old.UID]
+	if old.SyncState == store.SyncSuperseded || refused {
+		o.SyncState = store.SyncSuperseded
+	}
+	if refused {
+		u.supersede = append(u.supersede, old.UID)
+	}
+}
+
+// merge sets o's data to the hub's copy with central's version on top; false when that
+// says nothing new.
+func (u *upsert) merge(o *tracker.Obj, it *tracker.Item, old *tracker.Obj) bool {
+	if old.Stub || it.Data["hubStub"] == true || old.SyncState == store.SyncRejected {
+		// A stub never merges: merging would keep the old fields or the stub mark.
+		// Nor does central's version of a refused object: the local data is what
+		// central refused.
+		o.Data = u.answer(nil, it)
+		return true
+	}
+	full := u.fulls[old.UID]
+	if full == nil {
+		full = u.h.Index.Full(old)
+	}
+	answer := u.answer(full, it)
+	o.Data = tracker.Merge(full, answer)
+	if u.a.From != Saved {
+		u.h.dropCleared(o.Data, answer, it, u.a)
+	}
+	if owners, ok := answer["programOwners"].([]any); ok {
+		o.Data["programOwners"] = u.mergeOwners(full["programOwners"], owners)
+	}
+	// Nothing new leaves only the user's visibility to store. Rewriting every object of
+	// every online read wrote about 250 MB a minute on the Pis (docs/PERFORMANCE.md,
+	// History, 2026-10-27).
+	return old.SyncState != o.SyncState || old.OwnerOrgUnit != o.OwnerOrgUnit || !reflect.DeepEqual(o.Data, full)
+}
+
+// answer is what the answer says of an object whose copy the hub holds as held (nil for
+// none): for an online read, without what its fields list left half told (widen).
+func (u *upsert) answer(held tracker.M, it *tracker.Item) tracker.M {
+	if u.a.From != Read {
+		return it.Data
+	}
+	return widen(held, it.Data)
+}
+
+// mergeOwners is the hub's list of a person's program owners with the answer's on top.
+// Central lists only the programs the reader may read, and of those only the one asked
+// for (DHIS2-22370), so a program that is missing keeps its owner, unless it is the one
+// asked for (review O-02).
+func (u *upsert) mergeOwners(held any, answer []any) []any {
+	said := map[string]tracker.M{}
+	for _, po := range listOf(answer) {
+		said[tracker.Str(po, "program")] = po
+	}
+	out := []any{}
+	for _, po := range listOf(held) { // in their places: a pull of each program rewrites nothing
+		program := tracker.Str(po, "program")
+		if now, ok := said[program]; ok {
+			out = append(out, now)
+			delete(said, program)
+		} else if program != u.a.Program {
+			out = append(out, po)
+		}
+	}
+	for _, po := range listOf(answer) {
+		if _, ok := said[tracker.Str(po, "program")]; ok {
+			out = append(out, po)
+		}
+	}
+	return out
+}
+
+// itemFields: an object's lists, with the fields that name an item and hold its value.
+var itemFields = map[string][2]string{"attributes": {"attribute", "value"}, "dataValues": {"dataElement", "value"},
+	"notes": {"note", "value"}, "programOwners": {"program", "orgUnit"}}
+
+// nestedFields: an object's nested objects that are of no use without a field.
+var nestedFields = map[string]string{"geometry": "coordinates", "assignedUser": "uid"}
+
+// widen returns central's answer to an online read without what its fields list left
+// half told ("dataValues[dataElement]", "attributes::size", "geometry[type]"), so that
+// one user's narrow read does not become every user's copy (review O-37). A list that
+// does not name its items is left out, as one the read did not ask for. An item without
+// its value, or a nested object without the field it needs (nestedFields), is the held
+// one whatever else it says, or left out when the hub holds none; so is one that adds
+// nothing to the held one. An item whose value is null was told: it has none.
+func widen(held, answer tracker.M) tracker.M {
+	out := maps.Clone(answer)
+	for k, v := range answer {
+		fields, isList := itemFields[k]
+		if !isList {
+			m, nested := v.(tracker.M)
+			need, half := nestedFields[k]
+			half = half && m[need] == nil
+			if nested && (half || addsNothing(held[k], v)) {
+				if out[k] = held[k]; out[k] == nil {
+					delete(out, k)
+				}
+			}
+			continue
+		}
+		if items, ok := widenItems(held[k], v, fields[0], fields[1]); ok {
+			out[k] = items
+		} else {
+			delete(out, k)
+		}
+	}
+	return out
+}
+
+// widenItems is widen for a list; ok is false when it does not name its items.
+func widenItems(held, answer any, name, value string) (out []any, ok bool) {
+	items, ok := answer.([]any)
+	if !ok {
+		return nil, false
+	}
+	have := map[string]tracker.M{}
+	for _, m := range listOf(held) {
+		have[tracker.Str(m, name)] = m
+	}
+	out = []any{}
+	for _, v := range items {
+		m, _ := v.(tracker.M)
+		uid := tracker.Str(m, name)
+		if uid == "" {
+			return nil, false
+		}
+		_, told := m[value]
+		switch old := have[uid]; {
+		case old != nil && (!told || addsNothing(old, m)):
+			out = append(out, old)
+		case m[value] != nil:
+			out = append(out, m)
+		}
+	}
+	return out, true
+}
+
+// addsNothing reports whether answer holds nothing that differs from held: the same
+// value, or an object with fewer fields.
+func addsNothing(held, answer any) bool {
+	h, isObject := held.(tracker.M)
+	a, _ := answer.(tracker.M)
+	if !isObject || a == nil {
+		return reflect.DeepEqual(held, answer)
+	}
+	for k, v := range a {
+		if !addsNothing(h[k], v) {
+			return false
+		}
+	}
+	return true
+}
+
+// stampTimes gives an object without times (an online read with a narrow fields list; a
+// new object saved online has no createdAt, StoreCentral gives its updatedAt) the
+// hub's now, so the hub's copy carries a time until the next pull gives central's, and
+// a full pull running meanwhile keeps the object visible to its author (S2).
+func (u *upsert) stampTimes(o *tracker.Obj) {
+	o.UpdatedAt = tracker.Str(o.Data, "updatedAt")
+	if o.UpdatedAt != "" && o.Data["createdAt"] != nil {
+		return
+	}
+	now := u.h.CentralTime(time.Now())
+	if o.UpdatedAt == "" {
+		o.UpdatedAt, o.Data["updatedAt"] = now, now
+	}
+	if o.Data["createdAt"] == nil {
+		o.Data["createdAt"] = now
+	}
+}
+
+// write stores what take decided and the user's visibility of it, in one transaction.
+func (u *upsert) write(userID int64) error {
+	h := u.h
 	changes := map[uint32]bool{}
-	for _, o := range objs {
+	for _, o := range u.objs {
 		if o.Slot == 0 {
 			o.Slot = h.Index.SlotFor(o.UID)
 		}
@@ -326,23 +548,23 @@ func (h *Hub) upsertCentral(userID int64, payload tracker.M, a Answer) ([]string
 	}
 	vc := h.Index.PrepareVisibility(userID, changes)
 	err := h.Store.Tx(context.Background(), func(tx *sql.Tx) error {
-		for _, o := range objs {
-			if o.Kind == "visibility-only" {
+		for _, o := range u.objs {
+			if o.Kind == visibilityOnly {
 				continue
 			}
 			// A local save stored since the read above wins until pushed (review R-33).
 			if pending, err := h.Store.Pending(tx, o.UID); err != nil {
 				return err
 			} else if pending {
-				o.Kind = "visibility-only"
+				o.Kind = visibilityOnly
 				continue
 			}
 			if err := h.Store.PutObject(tx, o.ToStore()); err != nil {
 				return err
 			}
 		}
-		for _, uid := range supersede {
-			if batch[uid].Kind != "visibility-only" {
+		for _, uid := range u.supersede {
+			if u.batch[uid].Kind != visibilityOnly {
 				if err := h.Refusals.ReportAgain(tx, uid); err != nil {
 					return err
 				}
@@ -351,21 +573,7 @@ func (h *Hub) upsertCentral(userID int64, payload tracker.M, a Answer) ([]string
 		return vc.Write(h.Store, tx)
 	})
 	vc.Done(err == nil)
-	if err != nil {
-		return nil, err
-	}
-	var uids []string
-	for _, o := range objs {
-		if o.Kind != "visibility-only" {
-			h.Index.Put(o)
-		}
-		uids = append(uids, o.UID)
-	}
-	wasLocal = slices.DeleteFunc(wasLocal, func(uid string) bool { return batch[uid].Kind == "visibility-only" })
-	if len(wasLocal) > 0 {
-		h.ShareByRules(wasLocal)
-	}
-	return uids, nil
+	return err
 }
 
 func listOf(v any) []tracker.M {
@@ -558,31 +766,25 @@ func (h *Hub) MarkVisible(userID int64, slots []uint32) error {
 	return h.setVisibility(userID, changes)
 }
 
-// dropCleared removes from data (the hub's copy merged with central's answer it) the
+// dropCleared removes from data (the hub's copy merged with central's answer) the
 // values central no longer holds: the data values an event's answer leaves out, and
 // the attributes a person's or an enrollment's answer covers but leaves out
 // (StoreCentral). A list the answer leaves out altogether is kept: the request did not
 // ask for it.
-func (h *Hub) dropCleared(data tracker.M, it *tracker.Item, a Answer, items []*tracker.Item) {
+func (h *Hub) dropCleared(data, answer tracker.M, it *tracker.Item, a Answer) {
 	switch it.Kind {
 	case store.KindEvent:
-		if dv, ok := it.Data["dataValues"]; ok {
+		if dv, ok := answer["dataValues"]; ok {
 			data["dataValues"] = dv
 		}
 	case store.KindTrackedEntity:
-		dropAttributes(data, it.Data, func() map[string]bool { return h.coveredAttributes(it, a, items) })
+		dropAttributes(data, answer, func() map[string]bool {
+			return h.coveredAttributes(cmp.Or(tracker.Str(answer, "trackedEntityType"), tracker.Str(data, "trackedEntityType")), a.Program)
+		})
 	case store.KindEnrollment:
 		// Central lists the program's attributes on each enrollment (checked on 2.42.7.1).
-		dropAttributes(data, it.Data, func() map[string]bool {
-			out := map[string]bool{}
-			if cat := h.Catalog(); cat != nil {
-				if p := cat.Programs[cmp.Or(tracker.Str(it.Data, "program"), tracker.Str(data, "program"))]; p != nil {
-					for _, at := range p.Attributes {
-						out[at.ID] = true
-					}
-				}
-			}
-			return out
+		dropAttributes(data, answer, func() map[string]bool {
+			return h.coveredAttributes("", tracker.Str(data, "program"))
 		})
 	}
 }
@@ -609,43 +811,23 @@ func dropAttributes(data, answer tracker.M, covered func() map[string]bool) {
 	})
 }
 
-// coveredAttributes are the attributes a person's answer covers, as Android's SDK reads
-// a download (TrackedEntityInstanceHandler.deleteOrphanAttributes): those of the
-// program the request named, or without one those of the person's type and of the
-// programs the person is enrolled in.
-func (h *Hub) coveredAttributes(it *tracker.Item, a Answer, items []*tracker.Item) map[string]bool {
+// coveredAttributes are the attributes an answer covers: those of the program the
+// request named, or without one those of the person's type (tet). Without a program
+// central leaves out the attributes of the programs the person is enrolled in (2.43),
+// so their absence says nothing: taking them for cleared removed the person from
+// offline searches (review O-17).
+func (h *Hub) coveredAttributes(tet, program string) map[string]bool {
 	out := map[string]bool{}
 	cat := h.Catalog()
 	if cat == nil {
 		return out
 	}
-	add := func(attrs []access.AttrMeta) {
-		for _, at := range attrs {
-			out[at.ID] = true
-		}
+	attrs := cat.TETAttributes[tet]
+	if p := cat.Programs[program]; p != nil {
+		attrs = p.Attributes
 	}
-	if p := cat.Programs[a.Program]; p != nil {
-		add(p.Attributes)
-		return out
-	}
-	tet := tracker.Str(it.Data, "trackedEntityType")
-	if old := h.Index.Get(it.UID); tet == "" && old != nil {
-		tet = old.TET
-	}
-	add(cat.TETAttributes[tet])
-	programs := map[string]bool{}
-	for _, e := range h.Index.EnrollmentsOf(it.UID) {
-		programs[e.Program] = true
-	}
-	for _, x := range items {
-		if x.Kind == store.KindEnrollment && x.TE == it.UID {
-			programs[tracker.Str(x.Data, "program")] = true
-		}
-	}
-	for p := range programs {
-		if pm := cat.Programs[p]; pm != nil {
-			add(pm.Attributes)
-		}
+	for _, at := range attrs {
+		out[at.ID] = true
 	}
 	return out
 }

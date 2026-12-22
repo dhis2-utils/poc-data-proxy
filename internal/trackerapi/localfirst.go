@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -98,24 +99,31 @@ func (a *API) programsLocal(uid string, listed func(string) bool) bool {
 // when the hub's answer is not one it may give for central (anything but 200 or 404),
 // so the caller asks central.
 func (a *API) serveLocalFirst(w http.ResponseWriter, r *http.Request, sess *core.Session) bool {
-	buf := &bufferedResponse{header: http.Header{}, status: 200}
+	buf := newBufferedResponse()
 	a.serveLocal(buf, r, sess, nil)
 	if buf.status != http.StatusOK && buf.status != http.StatusNotFound {
 		return false
 	}
-	for k, v := range buf.header {
-		w.Header()[k] = v
-	}
-	w.Header().Set("X-Hub-Mode", "local")
-	w.WriteHeader(buf.status)
-	w.Write(buf.body.Bytes())
+	buf.header.Set("X-Hub-Mode", "local")
+	buf.writeTo(w)
 	return true
 }
 
+// bufferedResponse holds an answer until the hub knows whether to give it.
 type bufferedResponse struct {
 	header http.Header
 	status int
 	body   bytes.Buffer
+}
+
+func newBufferedResponse() *bufferedResponse {
+	return &bufferedResponse{header: http.Header{}, status: http.StatusOK}
+}
+
+func (b *bufferedResponse) writeTo(w http.ResponseWriter) {
+	maps.Copy(w.Header(), b.header)
+	w.WriteHeader(b.status)
+	w.Write(b.body.Bytes())
 }
 
 func (b *bufferedResponse) Header() http.Header         { return b.header }
