@@ -43,12 +43,15 @@ import (
 
 	"github.com/dhis2/facility-hub/internal/central"
 	"github.com/dhis2/facility-hub/internal/core"
+	"github.com/dhis2/facility-hub/internal/diskfree"
 	"github.com/dhis2/facility-hub/internal/store"
 )
 
 // The release source and the supplier's ed25519 public key (base64), set when the
 // binary is built (-ldflags -X github.com/dhis2/facility-hub/internal/upgrade.ReleaseKey=…).
-// A build without a key never upgrades.
+// A build without a key never upgrades. ReleaseKey may list several keys, separated by
+// commas: a release that changes the key trusts the old one, which signs it, and the new
+// one, which signs the next (docs/OPERATIONS.md, "Signing releases").
 var (
 	ReleaseBase = "https://github.com/dhis2-utils/poc-data-proxy/releases/download"
 	ReleaseKey  = ""
@@ -140,6 +143,9 @@ func (u *Upgrader) Check(ctx context.Context) {
 }
 
 func (u *Upgrader) check(ctx context.Context) error {
+	if u.H.Upgrading.Load() {
+		return nil // the last upgrade is not confirmed yet, and may still need its old store
+	}
 	c, err := u.fetchChoice(ctx)
 	if err != nil || c == nil || CompareVersions(c.Version, u.H.Version) <= 0 {
 		return err
@@ -209,18 +215,22 @@ func (u *Upgrader) check(ctx context.Context) error {
 			slog.Warn("upgrading with stuck outbox entries; their authors must log in online", "entries", stuck)
 		}
 	}
+	next, prev := u.StorePath+".next", u.StorePath+".prev"
+	removeStore(next)
+	removeStore(prev) // the swap moves the live store here, and Recover moves it back
+	if err := u.checkSpace(m.Version); err != nil {
+		return err
+	}
 	// Refuse local writes from here on, so the store copy is complete.
 	u.H.FreezeLocalWrites()
 	ok := false
 	defer func() {
 		if !ok {
+			removeStore(next) // whole or half made, it may be what fills the disk
 			u.H.ThawLocalWrites()
 		}
 	}()
 	// 3. Migrations on a copy of the store, run by the new binary.
-	next, prev := u.StorePath+".next", u.StorePath+".prev"
-	removeStore(next)
-	removeStore(prev) // the swap moves the live store here, and Recover moves it back
 	if err := u.H.Store.BackupTo(next); err != nil {
 		return fmt.Errorf("store copy: %w", err)
 	}
@@ -230,6 +240,9 @@ func (u *Upgrader) check(ctx context.Context) error {
 	}
 	if err := u.migrate(ctx, newBin, next, m.Version, dk); err != nil {
 		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err // the hub is being stopped: the next start upgrades
 	}
 	// 4. Swap binary and store, then re-exec.
 	exe, err := os.Executable()
@@ -269,13 +282,45 @@ func (u *Upgrader) check(ctx context.Context) error {
 	return err
 }
 
+// diskSpace is diskfree.Space (a variable for tests).
+var diskSpace = diskfree.Space
+
+// noSpace is the recorded reason, without the numbers, which change from cycle to cycle.
+const noSpace = "not enough free space on the hub's disk for a copy of its store; it is tried again once there is"
+
+// checkSpace refuses an upgrade whose store copy may not fit: it would fill the disk, and
+// saves would then fail (review O-24). Needed: the copy, half as much again for its
+// migrations (a rebuilt index is sorted in temporary files beside it), and 200 MB for
+// the binaries and for the hub to go on saving. The reason is recorded once.
+func (u *Upgrader) checkSpace(version string) error {
+	var size uint64
+	for _, f := range []string{u.StorePath, store.DataPath(u.StorePath)} {
+		for _, sfx := range []string{"", "-wal"} {
+			if fi, err := os.Stat(f + sfx); err == nil {
+				size += uint64(fi.Size())
+			}
+		}
+	}
+	need := size + size/2 + 200<<20
+	free, known := diskSpace(filepath.Dir(u.StorePath))
+	if !known || free >= need {
+		return nil
+	}
+	var last Result
+	json.Unmarshal([]byte(u.H.Store.Meta(core.MetaUpgrade)), &last)
+	if last.To != version || last.Reason != noSpace {
+		u.record(Result{Result: "failed", From: u.H.Version, To: version, Reason: noSpace})
+	}
+	return fmt.Errorf("upgrade to %s needs %d MB free, the disk has %d MB", version, need>>20, free>>20)
+}
+
 // migrateTimeout bounds a migration; local writes are frozen while it runs.
 var migrateTimeout = 2 * time.Minute
 
 // migrate runs the new binary's migrations on the store copy next. A version whose
 // migration fails is not tried again. One that ran out of time may only have needed
 // more on a slow disk: like an upgrade cut short, it is tried once more, and skipped
-// after a second time (review R-13).
+// after a second time (review R-13). One the hub's own stop cut short counts for nothing.
 func (u *Upgrader) migrate(ctx context.Context, newBin, next, version string, dk []byte) error {
 	// The data file's migrations need the data key: on standard input (on every system;
 	// Windows cannot pass other file handles to a child).
@@ -290,6 +335,9 @@ func (u *Upgrader) migrate(ctx context.Context, newBin, next, version string, dk
 		return nil
 	}
 	removeStore(next)
+	if ctx.Err() != nil {
+		return fmt.Errorf("migration: %w", ctx.Err())
+	}
 	reason := "migration failed: " + strings.TrimSpace(string(out))
 	if timedOut {
 		reason = "migration took longer than " + migrateTimeout.String()
@@ -465,17 +513,20 @@ func hasSHA256(path, sum string) bool {
 	return hex.EncodeToString(h.Sum(nil)) == strings.ToLower(sum)
 }
 
-// Verify checks a base64 ed25519 signature with a base64 public key.
-func Verify(pubB64 string, msg, sigB64 []byte) bool {
-	pub, err := base64.StdEncoding.DecodeString(strings.TrimSpace(pubB64))
-	if err != nil || len(pub) != ed25519.PublicKeySize {
-		return false
-	}
+// Verify checks a base64 ed25519 signature with one of a list of base64 public keys
+// (ReleaseKey).
+func Verify(pubsB64 string, msg, sigB64 []byte) bool {
 	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(sigB64)))
 	if err != nil {
 		return false
 	}
-	return ed25519.Verify(pub, msg, sig)
+	for _, k := range strings.Split(pubsB64, ",") {
+		pub, err := base64.StdEncoding.DecodeString(strings.TrimSpace(k))
+		if err == nil && len(pub) == ed25519.PublicKeySize && ed25519.Verify(pub, msg, sig) {
+			return true
+		}
+	}
+	return false
 }
 
 // InStage decides whether this hub takes the chosen version now: a pilot hub, or one
@@ -597,6 +648,10 @@ func (u *Upgrader) AfterBoot(ctx context.Context, selfStatusURL string) {
 			u.record(Result{Result: "failed", From: mk.From, To: mk.To, Reason: reason})
 			return
 		}
+		if !exists(mk.PrevStore) {
+			u.keep(path, mk) // confirmed at an earlier start, which could not delete the marker
+			return
+		}
 	default:
 		os.Remove(path)
 		return
@@ -625,24 +680,47 @@ func (u *Upgrader) AfterBoot(ctx context.Context, selfStatusURL string) {
 func Unconfirmed(dataDir, version string) bool {
 	b, err := os.ReadFile(filepath.Join(dataDir, "upgrade.json"))
 	var mk Marker
-	return err == nil && json.Unmarshal(b, &mk) == nil && mk.State == "swapped" && mk.To == version
+	return err == nil && json.Unmarshal(b, &mk) == nil && mk.unconfirmed(version)
+}
+
+// unconfirmed: version is swapped in and may still be rolled back. Confirming removes
+// the previous store, so without one the marker only outlived its upgrade (Windows does
+// not delete a file a virus scanner holds) and must decide nothing (review O-26).
+func (mk Marker) unconfirmed(version string) bool {
+	return mk.State == "swapped" && mk.To == version && exists(mk.PrevStore)
 }
 
 // confirm health-checks a swapped-in version: it keeps it, or rolls back.
 func (u *Upgrader) confirm(ctx context.Context, selfStatusURL, path string, mk Marker) {
 	reason := u.healthCheck(ctx, selfStatusURL)
+	if ctx.Err() != nil {
+		// The hub is being stopped: that says nothing against the release. The next start
+		// checks it, and this one does not count as failed (CountStart).
+		mk.Starts = 0
+		writeMarker(path, mk)
+		return
+	}
 	if reason == "" {
-		os.Remove(path)
-		removeStore(mk.PrevStore)
-		u.record(Result{Result: "ok", From: mk.From, To: mk.To})
-		u.H.ThawLocalWrites() // frozen since the start (Unconfirmed)
+		u.keep(path, mk)
 		return
 	}
 	slog.Error("upgrade health check failed, rolling back", "reason", reason)
 	mk.State, mk.Reason = "rolledback", "health check failed: "+reason
-	if err := writeMarker(path, mk); err != nil {
-		slog.Error("rollback: marker not written; staying on this version", "err", err)
-		return
+	// Without the marker a rollback cut short would not be finished. The hub goes on
+	// refusing saves meanwhile: they would be lost with this store.
+	for logged := false; ; logged = true {
+		err := writeMarker(path, mk)
+		if err == nil {
+			break
+		}
+		if !logged {
+			slog.Error("rollback: marker not written; trying until it is", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(markerRetry):
+		}
 	}
 	dk, _ := u.H.Store.DK()
 	u.Shutdown()
@@ -655,10 +733,35 @@ func (u *Upgrader) confirm(ctx context.Context, selfStatusURL, path string, mk M
 		slog.Error("rollback: binary restore failed", "err", err)
 		os.Exit(1)
 	}
+	if ctx.Err() != nil {
+		return // stopped meanwhile: the old release starts next time
+	}
 	if err := Reexec(mk.ExePath, dk); err != nil {
 		slog.Error("rollback: re-exec failed", "err", err)
 		os.Exit(1)
 	}
+}
+
+// markerRetry is the wait between tries to write a rollback's marker.
+var markerRetry = 10 * time.Second
+
+// keep ends a confirmed upgrade. The old store goes even where the marker stays: with
+// it, failed starts later would roll back over the saves made since (unconfirmed).
+func (u *Upgrader) keep(path string, mk Marker) {
+	os.Remove(path)
+	removeStore(mk.PrevStore)
+	// The programs an upgrade leaves, this one's and earlier ones' (about 30 MB each).
+	// The hub's own may run from the same folder, as "hub" or "hub.exe".
+	os.Remove(mk.PrevBinary)
+	os.Remove(mk.ExePath + ".old") // replaceBinary, on Windows
+	files, _ := os.ReadDir(u.dir("bin"))
+	for _, f := range files {
+		if strings.HasPrefix(f.Name(), "hub-") {
+			os.Remove(filepath.Join(u.dir("bin"), f.Name()))
+		}
+	}
+	u.record(Result{Result: "ok", From: mk.From, To: mk.To})
+	u.H.ThawLocalWrites() // frozen since the start (Unconfirmed)
 }
 
 // healthCheck: the store opens and /hub/status responds. Central is not part of it: a
@@ -677,8 +780,12 @@ func (u *Upgrader) healthCheck(ctx context.Context, statusURL string) string {
 	}
 	client := &http.Client{Timeout: 10 * time.Second, Transport: insecureTransport()}
 	var lastErr error
-	for i := 0; i < 20; i++ {
-		resp, err := client.Get(statusURL)
+	req, err := http.NewRequestWithContext(ctx, "GET", statusURL, nil)
+	if err != nil {
+		return "/hub/status: " + err.Error()
+	}
+	for i := 0; i < 20 && ctx.Err() == nil; i++ {
+		resp, err := client.Do(req)
 		if err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == 200 {
@@ -688,9 +795,12 @@ func (u *Upgrader) healthCheck(ctx context.Context, statusURL string) string {
 		} else {
 			lastErr = err
 		}
-		time.Sleep(500 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
-	return "/hub/status: " + lastErr.Error()
+	return fmt.Sprint("/hub/status: ", lastErr)
 }
 
 // --- files and exec -----------------------------------------------------------------------
@@ -719,6 +829,10 @@ func writeMarker(path string, mk Marker) error {
 // The swap moves live to prev, then next to live, one file at a time; swapping back
 // moves live to next, then prev to live. From any point of either, swapping back ends
 // with the old store live (swapStore).
+//
+// Without a previous store there is nothing to swap back: the swap had not begun, or a
+// swap back is complete. Swapping anyway would move the only store aside (review O-26).
+// Without the migrated copy either, the marker outlived its upgrade.
 func Recover(dataDir, storePath, version string) error {
 	b, err := os.ReadFile(filepath.Join(dataDir, "upgrade.json"))
 	if err != nil {
@@ -728,8 +842,14 @@ func Recover(dataDir, storePath, version string) error {
 	if json.Unmarshal(b, &mk) != nil || mk.State == "swapped" && version == mk.To {
 		return nil
 	}
-	if err := swapStore(storePath, mk.PrevStore, storePath+".next"); err != nil {
-		return fmt.Errorf("upgrade: putting the old store back: %w", err)
+	next := storePath + ".next"
+	if !exists(mk.PrevStore) && !exists(next) {
+		return nil
+	}
+	if exists(mk.PrevStore) || exists(store.DataPath(mk.PrevStore)) {
+		if err := swapStore(storePath, mk.PrevStore, next); err != nil {
+			return fmt.Errorf("upgrade: putting the old store back: %w", err)
+		}
 	}
 	if mk.State == "rolledback" && version == mk.To {
 		if err := replaceBinary(mk.PrevBinary, mk.ExePath); err != nil {
@@ -751,12 +871,19 @@ const maxStarts = 3
 // marker; once maxStarts are spent, the upgrade is marked rolled back and Recover puts
 // the old store and binary back. The error then asks the caller to exit, so that the
 // service manager starts the old release, which reports the failure and skips the
-// version (AfterBoot).
+// version (AfterBoot). A rollback cut short is finished here too: what stops the release
+// (a value in hub.yaml it refuses) may also stop it before app.New calls Recover.
 func CountStart(dataDir, storePath, version string) error {
 	path := filepath.Join(dataDir, "upgrade.json")
 	b, err := os.ReadFile(path)
 	var mk Marker
-	if err != nil || json.Unmarshal(b, &mk) != nil || mk.State != "swapped" || mk.To != version {
+	if err != nil || json.Unmarshal(b, &mk) != nil {
+		return nil
+	}
+	if mk.State == "rolledback" && mk.To == version {
+		return Recover(dataDir, storePath, version)
+	}
+	if !mk.unconfirmed(version) {
 		return nil
 	}
 	mk.Starts++

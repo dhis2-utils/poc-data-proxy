@@ -4,6 +4,7 @@ package config
 
 import (
 	"bufio"
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -128,7 +129,9 @@ func Default() Config {
 }
 
 // Load parses a flat "key: value" YAML file. The image defaults file has no nesting,
-// so a full YAML parser is not worth the dependency.
+// so a full YAML parser is not worth the dependency. A line it refuses is an error, but
+// the rest is still read: the caller needs data_dir to count the failed start of a release
+// an upgrade swapped in (upgrade.CountStart, review O-25).
 func Load(path string) (Config, error) {
 	c := Default()
 	f, err := os.Open(path)
@@ -138,6 +141,7 @@ func Load(path string) (Config, error) {
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	line := 0
+	var bad error // the first
 	for sc.Scan() {
 		line++
 		s := stripComment(sc.Text())
@@ -146,17 +150,18 @@ func Load(path string) (Config, error) {
 		}
 		k, v, ok := strings.Cut(s, ":")
 		if !ok {
-			return c, fmt.Errorf("%s:%d: expected key: value", path, line)
+			bad = cmp.Or(bad, fmt.Errorf("%s:%d: expected key: value", path, line))
+			continue
 		}
 		k = strings.TrimSpace(k)
 		v = unquote(strings.TrimSpace(v))
 		if err := c.set(k, v); errors.Is(err, errUnknown) {
 			c.Unknown = append(c.Unknown, fmt.Sprintf("%s:%d: %s", path, line, k))
 		} else if err != nil {
-			return c, fmt.Errorf("%s:%d: %w", path, line, err)
+			bad = cmp.Or(bad, fmt.Errorf("%s:%d: %w", path, line, err))
 		}
 	}
-	return c, sc.Err()
+	return c, cmp.Or(bad, sc.Err())
 }
 
 func (c *Config) set(k, v string) error {
@@ -182,21 +187,21 @@ func (c *Config) set(k, v string) error {
 	case "data_dir":
 		c.DataDir = v
 	case "sync_interval":
-		c.SyncInterval, err = time.ParseDuration(v)
+		c.SyncInterval, err = duration(v, time.Millisecond)
 	case "ping_interval":
-		c.PingInterval, err = time.ParseDuration(v)
+		c.PingInterval, err = duration(v, time.Millisecond)
 	case "ping_timeout":
-		c.PingTimeout, err = time.ParseDuration(v)
+		c.PingTimeout, err = duration(v, time.Millisecond)
 	case "usb_dir":
 		c.USBDir = v
 	case "full_pull_interval":
-		c.FullPullInterval, err = time.ParseDuration(v)
+		c.FullPullInterval, err = duration(v, 0)
 	case "ownership_check_interval":
-		c.OwnershipCheckInterval, err = time.ParseDuration(v)
+		c.OwnershipCheckInterval, err = duration(v, 0)
 	case "access_refresh_interval":
-		c.AccessRefreshInterval, err = time.ParseDuration(v)
+		c.AccessRefreshInterval, err = duration(v, 0)
 	case "reconnect_delay":
-		c.ReconnectDelay, err = time.ParseDuration(v)
+		c.ReconnectDelay, err = duration(v, 0)
 	case "pat_expiry_days":
 		c.PATExpiryDays, err = strconv.Atoi(v)
 	case "reserved_pool_size":
@@ -206,15 +211,15 @@ func (c *Config) set(k, v string) error {
 	case "offline_search_facility":
 		c.OfflineSearchFacility, err = strconv.ParseBool(v)
 	case "session_idle":
-		c.SessionIdle, err = time.ParseDuration(v)
+		c.SessionIdle, err = duration(v, 0)
 	case "session_max":
-		c.SessionMax, err = time.ParseDuration(v)
+		c.SessionMax, err = duration(v, 0)
 	case "tpm":
 		c.TPM, err = strconv.ParseBool(v)
 	case "password_fallback":
 		c.PasswordFallback, err = strconv.ParseBool(v)
 	case "key_slot_max_age":
-		c.KeySlotMaxAge, err = time.ParseDuration(v)
+		c.KeySlotMaxAge, err = duration(v, 0)
 	case "hub_hosts":
 		c.HubHosts = splitList(v)
 		if slices.Contains(c.HubHosts, "*") {
@@ -229,6 +234,16 @@ func (c *Config) set(k, v string) error {
 		return errUnknown
 	}
 	return err
+}
+
+// duration parses a time of at least least; a negative one, or no pause between syncs or
+// probes, would crash the hub or keep it busy (review O-38).
+func duration(v string, least time.Duration) (time.Duration, error) {
+	d, err := time.ParseDuration(v)
+	if err == nil && d < least {
+		err = fmt.Errorf("%q is too short (at least %v)", v, least)
+	}
+	return d, err
 }
 
 var errUnknown = errors.New("unknown key")

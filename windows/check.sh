@@ -37,7 +37,7 @@ sys.exit(0 if struct.unpack_from('<H', b, pe + 24 + 68)[0] == 2 else 1)"
 # the compiled script, and 7-Zip versions differ in what they show of it, so the checks
 # read the source (the build above compiled exactly this file).
 STR=$(cat "$HERE/installer.nsi")
-for want in 'WriteUninstaller' 'DHIS2FacilityHub' 'service install' 'netsh advfirewall firewall add rule' 'certutil' 'dhis2.local' \
+for want in 'WriteUninstaller' 'DHIS2FacilityHub' 'service install' 'netsh.exe" advfirewall firewall add rule' 'certutil' 'dhis2.local' \
   'icacls' 'hub init' 'powercfg' 'Add-MpPreference' 'install.ini' 'CurrentVersion\Uninstall'; do
   check "the installer script: $want" grep -qF -- "$want" <<<"$STR"
 done
@@ -73,6 +73,16 @@ import re, sys
 bad = [l for l in open(sys.argv[1]) if re.search(r"(Run|nsExec::\w+)\s+'\"\$HubExe\"", l)]
 sys.exit(1 if bad else 0)
 PY
+# Review O-38: by bare name, a program next to the installer would run instead, elevated.
+full_paths() { python3 - "$HERE/installer.nsi" <<'PY'
+import re, sys
+cmds = [m[1] for l in open(sys.argv[1]) if not l.lstrip().startswith(";")
+        for m in [re.search(r"""(?:insertmacro Run|nsExec::\w+|StrCpy \$R0) ['`](.*)""", l)] if m]
+bad = [c for c in cmds if not re.match(r'"\$(SYSDIR|PLUGINSDIR)\\|\$\{cmd\}', c)]
+sys.exit(1 if bad or len(cmds) < 20 else 0)
+PY
+}
+check "every tool the installer runs has its full path" full_paths
 kept_newer_shown() { grep -q 'Kept the newer hub' <<<"$STR" && grep -qF '"DisplayVersion" "$ShownVersion"' <<<"$STR"; }
 check "a kept newer hub is logged and shown in the Apps list" kept_newer_shown
 # The Windows VM, 2026-11-20 and 21.

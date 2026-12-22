@@ -19,6 +19,7 @@ on:
       - go.sum
       - 'testdata/**'
       - 'internal/**/testdata/**'
+      - 'macos/install.sh'  # cmd/hub's tests run it
       - 'apps/facility-hub/**'
       - .github/workflows/test.yml
   workflow_dispatch:

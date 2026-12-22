@@ -211,18 +211,29 @@ func Conflict(ctx context.Context, ask func(q []byte) [][]byte, name string, own
 	return false
 }
 
-// Serve answers queries arriving on conn until ctx ends.
-func (r *Responder) Serve(ctx context.Context, conn net.PacketConn) {
-	go func() { <-ctx.Done(); conn.Close() }()
-	buf := make([]byte, 9000)
+// maxFails is how many reads in a row may fail before the socket is given up. A single
+// failure is no reason: Windows reports an earlier answer that did not arrive that way.
+const maxFails = 10
+
+// Serve answers queries arriving on conn until ctx ends, or reading it keeps failing. It
+// closes conn.
+func (r *Responder) Serve(ctx context.Context, conn net.PacketConn) error {
+	defer conn.Close()
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
+	buf := make([]byte, 64<<10) // any datagram fits: Windows fails the read of one that does not
+	fails := 0
 	for {
 		n, from, err := conn.ReadFrom(buf)
+		if ctx.Err() != nil {
+			return nil
+		}
 		if err != nil {
-			if ctx.Err() != nil {
-				return
+			if fails++; fails >= maxFails {
+				return err
 			}
 			continue
 		}
+		fails = 0
 		if r.silenced.Load() {
 			continue
 		}
@@ -249,15 +260,43 @@ func hasQU(q []byte) bool {
 	return ok && next+4 <= len(q) && q[next+2]&0x80 != 0
 }
 
+// listen opens the mDNS group's socket (a variable for tests).
+var listen = func() (net.PacketConn, error) { return net.ListenMulticastUDP("udp4", nil, group) }
+
+// retryAfter is the wait before a broken socket is opened anew.
+var retryAfter = 10 * time.Second
+
+// serveAgain serves conn, and a new socket each time one breaks (the network adapter
+// was reset, say), until ctx ends.
+func (r *Responder) serveAgain(ctx context.Context, conn net.PacketConn) {
+	for {
+		err := r.Serve(ctx, conn)
+		if err == nil {
+			return
+		}
+		slog.Warn("mdns: the socket broke; opening it again", "err", err)
+		for conn = nil; conn == nil; {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(retryAfter):
+			}
+			if c, err := listen(); err == nil {
+				conn = c
+			}
+		}
+	}
+}
+
 // Run listens on the mDNS group (sharing the port with the system's own responder) and
 // answers until ctx ends, checking for another device with the name at start and
 // every 5 minutes.
 func (r *Responder) Run(ctx context.Context) error {
-	conn, err := net.ListenMulticastUDP("udp4", nil, group)
+	conn, err := listen()
 	if err != nil {
 		return err
 	}
-	go r.Serve(ctx, conn)
+	go r.serveAgain(ctx, conn)
 	check := func() {
 		var own []net.IP
 		for _, n := range r.Nets() {

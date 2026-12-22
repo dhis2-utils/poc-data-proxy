@@ -3,7 +3,9 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 // The plain-HTTP start page is off unless the image asks for it.
@@ -56,5 +58,36 @@ func TestUnknownKeyIsReported(t *testing.T) {
 	os.WriteFile(p, []byte("sync_interval: often\n"), 0o644)
 	if _, err := Load(p); err == nil {
 		t.Error("bad duration accepted")
+	}
+}
+
+// O-38: an interval of nothing or less crashed the hub at its start (or kept it busy
+// without a pause). It is refused, with its line.
+func TestIntervalsMustBePositive(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "hub.yaml")
+	for _, line := range []string{"sync_interval: -5m", "sync_interval: 0s", "ping_interval: 0s", "ping_timeout: -1s",
+		"key_slot_max_age: -1h", "reconnect_delay: -1m"} {
+		os.WriteFile(p, []byte("tls: false\n"+line+"\n"), 0o644)
+		if _, err := Load(p); err == nil || !strings.Contains(err.Error(), ":2:") {
+			t.Errorf("%s: %v", line, err)
+		}
+	}
+	os.WriteFile(p, []byte("sync_interval: 5m\nreconnect_delay: 0s\naccess_refresh_interval: 0s\n"), 0o644)
+	if c, err := Load(p); err != nil || c.SyncInterval != 5*time.Minute || c.ReconnectDelay != 0 {
+		t.Errorf("%v %+v", err, c)
+	}
+}
+
+// O-25: a value Load refuses does not hide the rest of the file: the hub needs data_dir
+// to count the failed start of an upgraded release.
+func TestBadValueKeepsTheOtherSettings(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "hub.yaml")
+	os.WriteFile(p, []byte("network: ifupdown\nno colon\ndata_dir: /srv/hub\n"), 0o644)
+	c, err := Load(p)
+	if err == nil || !strings.Contains(err.Error(), ":1:") {
+		t.Errorf("error %v, want the first bad line", err)
+	}
+	if c.DataDir != "/srv/hub" {
+		t.Errorf("data_dir %q", c.DataDir)
 	}
 }

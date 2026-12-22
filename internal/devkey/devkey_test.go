@@ -25,25 +25,14 @@ func swtpm(t *testing.T, dir string, persistent bool) *TPM {
 	if _, err := exec.LookPath("swtpm"); err != nil {
 		t.Skip("swtpm not installed")
 	}
-	l, _ := net.Listen("tcp", "127.0.0.1:0")
-	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
-	cmd := exec.Command("swtpm", "socket", "--tpm2", "--tpmstate", "dir="+dir,
-		"--server", fmt.Sprintf("type=tcp,port=%d,bindaddr=127.0.0.1", port),
-		"--ctrl", fmt.Sprintf("type=tcp,port=%d,bindaddr=127.0.0.1", port+1),
-		"--flags", "not-need-init,startup-clear")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	// swtpm binds its ports itself, so another program may take one first: then it exits,
+	// and other ports are tried.
 	var tr *tcp.TPM
 	var err error
-	for i := 0; i < 50; i++ {
-		if tr, err = tcp.Open(tcp.Config{CommandAddress: fmt.Sprintf("127.0.0.1:%d", port),
-			PlatformAddress: fmt.Sprintf("127.0.0.1:%d", port+1)}); err == nil {
+	for range 10 {
+		if tr, err = startTPM(t, dir); err == nil {
 			break
 		}
-		time.Sleep(100 * time.Millisecond)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -63,6 +52,44 @@ func swtpm(t *testing.T, dir string, persistent bool) *TPM {
 		}
 	}
 	return d
+}
+
+// startTPM starts swtpm on two free ports and connects to it.
+func startTPM(t *testing.T, dir string) (*tcp.TPM, error) {
+	var ls [2]net.Listener
+	for i := range ls { // both held at once, so they differ
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ls[i] = l
+	}
+	command, platform := ls[0].Addr().(*net.TCPAddr), ls[1].Addr().(*net.TCPAddr)
+	ls[0].Close()
+	ls[1].Close()
+	cmd := exec.Command("swtpm", "socket", "--tpm2", "--tpmstate", "dir="+dir,
+		"--server", fmt.Sprintf("type=tcp,port=%d,bindaddr=127.0.0.1", command.Port),
+		"--ctrl", fmt.Sprintf("type=tcp,port=%d,bindaddr=127.0.0.1", platform.Port),
+		"--flags", "not-need-init,startup-clear")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan struct{})
+	go func() { cmd.Wait(); close(ended) }()
+	t.Cleanup(func() { cmd.Process.Kill(); <-ended })
+	err := errors.New("swtpm did not start")
+	for range 100 {
+		var tr *tcp.TPM
+		if tr, err = tcp.Open(tcp.Config{CommandAddress: command.String(), PlatformAddress: platform.String()}); err == nil {
+			return tr, nil
+		}
+		select {
+		case <-ended:
+			return nil, fmt.Errorf("swtpm ended: %w", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	return nil, err
 }
 
 func TestTPMSealsAndUnseals(t *testing.T) {
@@ -171,5 +198,28 @@ func TestSealedFiles(t *testing.T) {
 	Use(nil)
 	if _, err := ReadFile(p); !errors.Is(err, ErrNoKey) {
 		t.Fatalf("read without the key: %v", err)
+	}
+}
+
+// Every secret the hub seals before anyone logs in is in Files (docs/SECURITY-DESIGN.md,
+// "Encryption at rest"): one written before the hub had a device key is sealed at the
+// next start, and one whose device key is gone is noticed. facility-wifi was left out
+// (O-36).
+func TestStartSealsEverySecret(t *testing.T) {
+	t.Cleanup(func() { set(nil, "") })
+	defer func(f func() (Device, error)) { OpenDevice = f }(OpenDevice)
+	OpenDevice = func() (Device, error) { return NewFake(), nil }
+	dir := t.TempDir()
+	names := []string{"tls.key", "ca.key", "setup-token", "setup-wifi", "facility-wifi", "network.json"}
+	for _, n := range names {
+		os.WriteFile(filepath.Join(dir, n), []byte("secret"), 0o600)
+	}
+	if err := Start(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range names {
+		if !Sealed(filepath.Join(dir, n)) {
+			t.Errorf("%s is not sealed", n)
+		}
 	}
 }

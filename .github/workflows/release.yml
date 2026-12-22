@@ -73,8 +73,11 @@ jobs:
           RELEASE_PUBLIC_KEY: ${{ vars.RELEASE_PUBLIC_KEY }}
         run: |
           test -n "$RELEASE_PUBLIC_KEY" || { echo "set the repository variable RELEASE_PUBLIC_KEY"; exit 1; }
+          grep -qxF "RELEASE_KEY=\"$RELEASE_PUBLIC_KEY\"" macos/install.sh ||
+            { echo "macos/install.sh trusts another release key than the repository variable RELEASE_PUBLIC_KEY"; exit 1; }
           FLAGS="-X main.version=$VERSION -X github.com/dhis2/facility-hub/internal/upgrade.ReleaseKey=$RELEASE_PUBLIC_KEY"
           mkdir -p bin
+          printf '%s\n' "$RELEASE_PUBLIC_KEY" > bin/release-key  # for the signing step
           for p in linux/arm64 linux/amd64 darwin/arm64 darwin/amd64; do
             out=bin/hub-${p%/*}-${p#*/}
             CGO_ENABLED=0 GOOS=${p%/*} GOARCH=${p#*/} go build -trimpath -ldflags "$FLAGS" -o "$out" ./cmd/hub
@@ -184,14 +187,23 @@ jobs:
           RELEASE_SIGNING_KEY: ${{ github.event_name == 'push' && secrets.RELEASE_SIGNING_KEY || '' }}
         run: |
           chmod +x bin/hub-tool
+          # Signed only with the first key the programs trust, or hubs could never take this
+          # release or the next one. That key is the one they were built with: the variable
+          # may have changed since (the wait for the reviewer, in a change of key).
+          TRUSTED=$(cat bin/release-key)
+          test -n "$TRUSTED" || { echo "no release key from the build"; exit 1; }
+          for f in bin/hub-linux-arm64 bin/hub-linux-amd64 bin/hub-windows-amd64.exe bin/hub-darwin-arm64 bin/hub-darwin-amd64; do
+            grep -qaF "$TRUSTED" "$f" || { echo "$f was not built with the release key"; exit 1; }
+          done
           KEY=$(mktemp); trap 'rm -f "$KEY"' EXIT
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             test -n "$RELEASE_SIGNING_KEY" || { echo "set the secret RELEASE_SIGNING_KEY in the environment release"; exit 1; }
             printf '%s\n' "$RELEASE_SIGNING_KEY" > "$KEY"
           else
             bin/hub-tool keygen -out "${KEY%.key}" && mv "${KEY%.key}.key" "$KEY"  # dry run: a throwaway key
+            TRUSTED=$(cat "${KEY%.key}.pub")
           fi
-          bin/hub-tool release -key "$KEY" -dir out -version "$VERSION" -image "img/dhis2-hub-$VERSION-arm64.img.xz" \
+          bin/hub-tool release -key "$KEY" -trusted "$TRUSTED" -dir out -version "$VERSION" -image "img/dhis2-hub-$VERSION-arm64.img.xz" \
             linux/arm64=bin/hub-linux-arm64 linux/amd64=bin/hub-linux-amd64 windows/amd64=bin/hub-windows-amd64.exe \
             darwin/arm64=bin/hub-darwin-arm64 darwin/amd64=bin/hub-darwin-amd64
           if [ -e "bin/dhis2-hub-$VERSION-setup.exe" ]; then cp "bin/dhis2-hub-$VERSION-setup.exe" out/; fi
