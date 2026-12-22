@@ -15,7 +15,7 @@ Terms: a **facility hub** is the hub as it is today. An **individual hub** is th
 | Users with two-factor login | Feasible the way Android Capture does it, if the country turns on DHIS2's own OAuth server. |
 | One installer with a choice | Feasible, and the smallest part of the work. |
 
-**Recommendation:** plan for both servers from the start. Each laptop gets one server at set-up, central or its facility's hub, and keeps it. Build syncing with central first, since syncing through a facility hub needs all of it as well. Then add the facility hub as a server, sooner if the pilot shows that LANs fail often.
+**Plan:** both servers from the start. Each laptop gets one server at set-up, central or its facility's hub, and keeps it. Build syncing with central first, since syncing through a facility hub needs all of it as well. Then add the facility hub as a server, sooner if the pilot shows that LANs fail often.
 
 ## Who needs it
 
@@ -56,7 +56,7 @@ Two hubs in one test, against the test suite's fake central, with about 45 lines
 | Colleagues find what the laptop registered | once the LAN is back | once the internet is back |
 | Everything reached central in the end, with the right author | yes | yes |
 
-The laptop does not replace the facility hub during the outage: it serves its own user only.
+The laptop does not replace the facility hub during the outage: it serves only the people who log in on that laptop.
 
 Then saves went through the laptop twice a second while the LAN failed for 100 seconds, in three ways. Every save was accepted and reached central.
 
@@ -113,7 +113,7 @@ The code is modest. The testing is not: every scenario for lost links, restarts,
 
 ### Could a laptop take over as the facility hub?
 
-Not easily, and it is not proposed. Colleagues could not log in, since the laptop has never had their passwords. It holds only what its own user may see. Their devices would not trust its certificate. And when the old hub came back with unsent changes, older edits could replace newer ones, as in the trial.
+Not easily, and it is not proposed. Colleagues who have not logged in on the laptop before could not log in, since it needs an online login first. It holds only what its own users may see. Their devices would not trust its certificate. And when the old hub came back with unsent changes, older edits could replace newer ones, as in the trial.
 
 The hub already has a safer way: move the disk or data folder to another machine, or restore from the USB stick ([DEPLOYMENT.md](../DEPLOYMENT.md), "Replacing or moving a hub"). A moved disk brings all the data. A restore from the stick brings the logins, the certificate and the unsent saves, but needs internet to fetch the rest.
 
@@ -132,7 +132,13 @@ Today a user with two-factor login cannot work through the hub: central refuses 
 
 This is from documentation and source, not tried: no instance at hand had OAuth turned on.
 
-**A smaller step, without changes on central:** keep a two-factor user's changes on the laptop, and send them when the user next logs in online with the code. It works while the login lasts, one hour by default. For one person back from outreach that is a natural moment. The study of 4 November describes it; it is not built.
+**A smaller step, without changes on central: send only while the user is logged in.** Normally the hub keeps an access token for each user and sends their offline changes by itself. Central refuses such tokens for users with two-factor login. For them the hub would use the login itself instead:
+
+1. The user logs in online with password and code, as on central. The hub fetches their data while that login lasts, one hour by default.
+2. Offline, they log in with the password only and work as usual. Their changes wait on the laptop.
+3. Back online, they log in with password and code again, and the hub sends what waits.
+
+The difference from OAuth is step 3: with OAuth the laptop sends by itself, without a new code. The price of the smaller step is that nothing is sent or fetched in the background, and changes wait if the user forgets to log in. Today the hub refuses changes that have waited 7 days for a login; outreach may need longer. The study of 4 November describes this step; it is not built.
 
 ## Risks that code does not remove
 
@@ -163,11 +169,15 @@ Changing from one kind to the other later means setting up again, once everythin
 5. Pilot it with a few outreach workers.
 6. Add the facility hub as a server, and pilot it where the LAN is known to fail.
 
-## To decide
+## Decisions
 
-1. **One person, or one PC?** Proposed: one PC. Anyone assigned to the facility can log in on it, as on a facility hub. It needs no extra code, and saves keep their author.
-2. **Who approves an individual hub?** Proposed: membership of a group on central, with no code by phone.
-3. **Is a TPM required?** Proposed: yes for individual hubs, though it stays optional for facility hubs.
-4. **Two-factor login:** is the smaller step enough at first, or is any country about to turn on OAuth on central?
+Decided on 22 December 2026:
+
+1. **Both servers are planned for:** central first, then the facility hub.
+2. **One PC, not one person.** Anyone assigned to the facility can log in on it, as on a facility hub. It needs no extra code, and saves keep their author.
+3. **Members of a group on central may set one up,** with no code by phone. This may be reconsidered later.
+4. **A TPM is required** for individual hubs, though it stays optional for facility hubs.
+
+Open: is the smaller step for two-factor login enough at first, or is any country about to turn on OAuth on central?
 
 **Until this is built:** do not install today's Windows hub on a laptop for a facility that already has a hub. Set-up offers to replace the facility hub, and accepting retires it.
