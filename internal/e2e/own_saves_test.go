@@ -2,8 +2,8 @@ package e2e
 
 // The order of saves of one record (review O-11 and what followed from it): attributes
 // sent under an enrollment are the person's; a fix sends what its author entered, not what
-// a colleague has replaced since; and what a user saves online takes the place of the same
-// values in their own saves that still wait.
+// a colleague has replaced since; and an online fix is not undone by the enrollment that
+// waited for it.
 
 import (
 	"fmt"

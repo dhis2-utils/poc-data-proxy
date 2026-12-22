@@ -75,7 +75,7 @@ type ownRefusal struct {
 	// with that parent.
 	WaitsFor string
 	// Capture opens the record in Capture through this hub, which answers the author's
-	// reads of it from its copy (trackerapi.ownRecord): for those the author
+	// reads of it from its copy (trackerapi.ownRefusedRecord): for those the author
 	// fixes, and not for a change that waits for its parent.
 	Capture string
 }

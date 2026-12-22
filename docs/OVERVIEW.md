@@ -99,7 +99,7 @@ At a busy health centre (300,000 people), the first full download takes about 15
 
 **Refused changes.** Central can refuse a change the hub accepted offline, for example after a metadata change. The change then stays on the hub, so staff still see what they entered, and the hub reports it on central with the error code and every value masked. Staff see their own refused changes on the hub's page. A hub manager can fix central and resend a whole group of refused changes on all hubs at once, or discard them. Neither Capture app shows a change refused after the save, so training must cover the hub's page.
 
-**Edits on both sides.** If a record is edited at the facility while the hub is offline, and also on central, the edit that reaches central last wins, and nobody is told. Android Capture on its own does the same. The hub counts these cases and the Facility Hub app shows them, so the pilot shows how common they are. Staff and districts should not edit a facility's records on central while its hub is offline.
+**Edits on both sides.** If a record is edited at the facility while the hub is offline, and also on central, the edit that reaches central last wins, and nobody is told. An edit from Capture web carries the whole form, so it can also undo newer values in fields the nurse did not touch. Android Capture, with or without a hub, sends only the changed values, so it replaces newer values of the same fields only. Edits from both apps carry the record's status and dates. The hub counts these cases and the Facility Hub app shows them, so the pilot shows how common they are. Staff and districts should not edit a facility's records on central while its hub is offline.
 
 ## Hardware and platforms
 

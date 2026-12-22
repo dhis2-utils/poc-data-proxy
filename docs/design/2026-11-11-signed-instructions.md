@@ -19,7 +19,7 @@ Each approved hub has a move key (32 bytes, `facility-hub-keys/<hub ID>`, shared
 
 ## What a hub accepts
 
-- A valid code for itself, and `issued` no earlier than the last one it accepted for that kind (it keeps the last per kind). Equal is the same entry read again; earlier is a replay.
+- A valid code for itself, and `issued` no earlier than the last one it accepted for that kind (it keeps the last per kind). Equal is the same entry read again; earlier is a replay. An `issued` more than five minutes ahead of central's clock is not accepted before that time comes, and does not count as the last one (review O-31).
 - Retries are signed as a whole entry; each instruction is applied once (the IDs applied only grow). A group Resend or Discard carries `orgUnits`, the org units of the manager who asked (the hubs their Refusals page counts): a hub applies it only if its facility is under one of them, and only to saves refused before the instruction's `at` (the age rule). An instruction for one refused change names its hub already. A group instruction without `orgUnits` is not applied.
 - Anything else is ignored. The hub's admin page and its heartbeat (`unsigned`) name the entries it ignored; the app flags such hubs.
 
@@ -31,7 +31,7 @@ A hub not approved (running on a staff member's token) cannot check a code. It i
 
 ## Approvals and Revoke
 
-- Approving a hub gives it a new move key. The app then adds the hub's code to each entry that already carries a valid code for another hub (content and `issued` unchanged, so other hubs see no change). An entry the approver may not write (`accounts`, superusers only) gets the new hub's code at the next save by a superuser; until then that hub reads `accounts` as an unapproved hub does.
+- Approving a hub gives it a new move key. The app then adds the hub's code to each entry that already carries a valid code for another hub (content and `issued` unchanged, so other hubs see no change). Since review O-35 it also signs an entry without a valid code, if its owner is a superuser or hub manager and no one else may write it. An entry the approver may not write (`accounts`, superusers only) gets the new hub's code at the next save by a superuser; until then that hub reads `accounts` as an unapproved hub does.
 - Revoke writes `signedStatus` revoked, deletes the hub's tokens, then disables the hub's own DHIS2 user (`POST /api/users/{id}/disabled`; a new random password if that is refused). Checked on 2.42.7.1 and 2.43.2.1 on 11 November 2026 with a hub manager's role (`F_USER_ADD`, `F_USER_VIEW`, `F_USER_GROUPS_READ_ONLY_ADD_MEMBERS`): both answer 204, the hub's user can no longer log in, and a user outside the manager's org units is refused (409). Making a revoked hub active again needs a newer signed `"active"`; the app does not offer it: reset the hub and approve it again.
 
 ## Remaining risks

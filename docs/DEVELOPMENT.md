@@ -139,7 +139,7 @@ The hub has no facility-specific configuration. It reads one small image-default
 | `listen` | Listen address, e.g. `:8443`; `:443` on the image, for `https://dhis2.local` |
 | `http_listen` | Plain-HTTP address for the start page and the hub's certificate (`:80` on the image, for `http://dhis2.local`); off when empty (the default). Every other request there gets the start page, which moves on to HTTPS once the device trusts the hub |
 | `data_dir` | Store (`hub.db` key file, `hub.db.data` encrypted data file), TLS certificates (the hub's authority `ca.crt` for devices, also served at `/hub/ca.crt`, with its key `ca.key`; the server's `tls.crt` and `tls.key`, renewed by the hub), request log, upgrade files |
-| `sync_interval`, `ping_interval`, `ping_timeout` | Sync cadence (default 15m, with ±10 % jitter) and connectivity probe (15s while offline, 60s while online; 5s timeout; spec 5.2) |
+| `sync_interval`, `ping_interval`, `ping_timeout` | Sync cadence (default 15m, with ±10 % jitter) and connectivity probe (15s while offline, 60s while online; 5s timeout; spec 5.2). Must be more than zero. No time in this file may be negative |
 | `reconnect_delay` | After an outage, wait up to this long at random before syncing, so hubs do not reach central together (default 5m). Until the outbox is pushed, the hub keeps answering tracker and aggregate requests itself |
 | Retention by program and tracked entity type | Central's dataStore key `facility-hub-config/retention`, read by every hub: `{"defaultMonths": 0, "programs": {"<program>": 12}, "trackedEntityTypes": {"<type>": 6}}`. Months of data kept, 0 or no entry keeps everything. Event programs keep events by event date. Tracker programs keep active enrollments in full and closed ones until their last change is older than the window, then as hidden stubs (for the "enrol once" check). Tracked entity types have no default: people are kept unless their type is named; an entity of a type with a window goes when it is old and has nothing left in full |
 | `access_refresh_interval` | How often each user's access list is re-read from central, besides at login (default 1h) |
@@ -162,7 +162,7 @@ Releases come from the supplier's GitHub releases (`dhis2-utils/poc-data-proxy`,
 ```bash
 ./hub keygen -out release        # release.key (the release workflow's secret), release.pub
 go build -ldflags "-X github.com/dhis2/facility-hub/internal/upgrade.ReleaseKey=$(cat release.pub)" ./cmd/hub
-./hub release -key release.key -dir out -version 0.3.0 [-image dhis2-hub-0.3.0-arm64.img.xz] \
+./hub release -key release.key -trusted "$(cat release.pub)" -dir out -version 0.3.0 [-image dhis2-hub-0.3.0-arm64.img.xz] \
     linux/arm64=hub-linux-arm64 linux/amd64=hub-linux-amd64 windows/amd64=hub-windows-amd64.exe
 ```
 
@@ -182,7 +182,7 @@ After a release, the next commit raises `VERSION`.
 4. enters the GitHub environment `release` (tags `v*` only), and signs with its secret `RELEASE_SIGNING_KEY`;
 5. publishes the release.
 
-The signing key is a secret of the environment `release`, not of the repository, so a workflow on another branch cannot read it; only the publish job of a tag push enters that environment. The public key is the repository variable `RELEASE_PUBLIC_KEY`. Tags cannot be moved or deleted, so run the workflow by hand first: a dry run on the same commit, which publishes nothing and signs with a throwaway key (and the Windows installer with the test certificate), whatever secrets are set. Actions in the workflows are pinned by commit; to update one, take the commit of its new tag from `git ls-remote --tags https://github.com/actions/<name>`. The workflows build with the newest Go 1.26 patch (`go-version: '1.26'`, `check-latest`), not the 1.26.0 that `go.mod` names as the least version; a move to Go 1.27 changes both.
+The signing key is a secret of the environment `release`, not of the repository, so a workflow on another branch cannot read it; only the publish job of a tag push enters that environment. The public key is the repository variable `RELEASE_PUBLIC_KEY`. During a change of key it lists several, separated by commas; the first one signs (OPERATIONS.md, "Signing releases"). `macos/install.sh` holds the same value, and the workflow stops when they differ. Tags cannot be moved or deleted, so run the workflow by hand first: a dry run on the same commit, which publishes nothing and signs with a throwaway key (and the Windows installer with the test certificate), whatever secrets are set. Actions in the workflows are pinned by commit; to update one, take the commit of its new tag from `git ls-remote --tags https://github.com/actions/<name>`. The workflows build with the newest Go 1.26 patch (`go-version: '1.26'`, `check-latest`), not the 1.26.0 that `go.mod` names as the least version; a move to Go 1.27 changes both.
 
 `out/` holds the release's assets: the binaries (`hub-linux-arm64`, …), the image if given, the Facility Hub app (added by the workflow), `release.json` (version, file names and SHA-256 per platform, the image) and `release.json.sig`. A build without a key never upgrades.
 
@@ -190,10 +190,11 @@ Each country chooses the version on central, in the Facility Hub app's "Hub vers
 
 1. downloads the binary in the background, beside the sync cycle, and verifies it against `release.json`;
 2. at a later cycle, once the binary is there: pushes its outbox;
-3. blocks tracker writes;
-4. runs the new binary's migrations on a copy of the store;
-5. swaps binary and store;
-6. re-execs in place, handing the in-memory data key over a pipe so the store stays unlocked;
-7. health-checks itself: the store and `/hub/status` (not central, so a slow or unreachable central does not roll a good release back).
+3. checks that the disk has room for a copy of the store (1.5 times its size plus 200 MB); if not, it reports that in `lastUpgrade` and tries again at the next cycle;
+4. blocks tracker writes;
+5. runs the new binary's migrations on a copy of the store;
+6. swaps binary and store;
+7. re-execs in place, handing the in-memory data key over a pipe so the store stays unlocked;
+8. health-checks itself at the address it listens on: the store and `/hub/status` (not central, so a slow or unreachable central does not roll a good release back).
 
 If the health check fails, it restores the previous binary and store and re-execs again. The result (`ok`, `failed` or `ignored`) goes into the heartbeat as `lastUpgrade`.
