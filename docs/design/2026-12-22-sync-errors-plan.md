@@ -122,6 +122,6 @@ Two requests to the DHIS2 tracker team: let a merge accept two people enrolled i
 
 ## What was tested for this plan
 
-On 22 December 2026, on new instances with the synthetic profile, 2.42.7.1 and 2.43.3. Step 1's claims: against the API. Step 2's claims: through a hub built from `f8f7fd5`, with throwaway tests that are not in the repository. Same results on both versions.
+On 22 December 2026, on new instances with the synthetic profile, 2.42.7.1 and 2.43.3. Step 1's claims: against the API. Step 2's claims: through a hub built from `10dc00e`, with throwaway tests that are not in the repository. Same results on both versions.
 
 Not tested: Android (on hold, and no tablet was available), eRegisters, relationships, and removing the hub's copy of a moved visit and then fetching it again under its new person. Test the last one first in step 2. If the hub or a tablet handles it badly, the moved visit gets a new UID, derived from the old one so that a repeat makes no second visit.
