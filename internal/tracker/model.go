@@ -224,7 +224,6 @@ func mergeList(old, incoming any, key string) []any {
 	return out
 }
 
-// DHIS2Time formats t like DHIS2 does in tracker payloads.
 // DHIS2Time formats t as DHIS2 writes times: without an offset, in t's own location
 // (pass it in central's time zone: core.Hub.CentralTime).
 func DHIS2Time(t time.Time) string { return t.Format(DHIS2Layout) }

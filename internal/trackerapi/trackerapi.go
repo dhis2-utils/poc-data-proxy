@@ -418,9 +418,9 @@ func (a *API) importLocal(w http.ResponseWriter, r *http.Request, sess *core.Ses
 		a.H.WebError(w, 400, "not supported offline: idScheme="+s, "")
 		return
 	}
-	var payload tracker.M
-	if err := json.Unmarshal(body, &payload); err != nil {
-		a.H.WebError(w, 400, "Invalid JSON payload: "+err.Error(), "")
+	payload, perr := tracker.ParsePayload(body)
+	if perr != nil {
+		a.writeErr(w, r, perr)
 		return
 	}
 	a.H.NoteClientClock(sess.UserID, payload)

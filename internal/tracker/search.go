@@ -36,6 +36,9 @@ type plan struct {
 	// needData: keep or sort read the objects' slim data, so each row is decoded.
 	needData bool
 	keep     func(o, enr *Obj) (bool, *APIError)
+	// everyRow: keep is asked about each of a person's enrollments, not only until one
+	// passes (an order by enrolment date takes its date from all that do).
+	everyRow bool
 	// finish runs on everything kept, when the order is not pushed down: it sorts, and
 	// may filter further.
 	finish func([]*Obj) ([]*Obj, *APIError)
@@ -81,8 +84,8 @@ func createdOrder(order string) (ok, desc bool) {
 	if len(keys) > 1 {
 		return false, false
 	}
-	f, dir, _ := strings.Cut(keys[0], ":")
-	return f == "createdAt", strings.EqualFold(dir, "desc")
+	f, desc := orderKey(keys[0])
+	return f == "createdAt", desc
 }
 
 // keyOrder is the column a single-key order sorts by in SQL, whether descending, and
@@ -94,8 +97,8 @@ func keyOrder(order string, events bool) (col string, desc, ok bool) {
 	}
 	keys := splitList(order)
 	if events && len(keys) == 1 {
-		if f, dir, _ := strings.Cut(keys[0], ":"); f == "occurredAt" {
-			return "occurred_at", strings.EqualFold(dir, "desc"), true
+		if f, desc := orderKey(keys[0]); f == "occurredAt" {
+			return "occurred_at", desc, true
 		}
 	}
 	return "", false, false
@@ -249,13 +252,15 @@ func (ix *Index) run(v *Viewer, p *plan, want int) ([]*Obj, bool, string, *APIEr
 			}
 		}
 		if err != nil {
-			return nil, false, "", &APIError{Status: 500, Message: "search: " + err.Error()}
+			// SQLite's text is of no use to a client, and tells about the hub.
+			slog.Error("search", "err", err)
+			return nil, false, "", &APIError{Status: 500, Message: "the hub could not run this search"}
 		}
 		for _, r := range rows {
 			if ctx.Err() != nil {
 				return nil, false, "", gone
 			}
-			if seen[r[0].UID] {
+			if seen[r[0].UID] && !p.everyRow {
 				continue
 			}
 			o := ix.row(r[0], p.needData)
@@ -270,7 +275,7 @@ func (ix *Index) run(v *Viewer, p *plan, want int) ([]*Obj, bool, string, *APIEr
 			}
 			if ok, err := p.keep(o, enr); err != nil {
 				return nil, false, "", err
-			} else if !ok {
+			} else if !ok || seen[o.UID] {
 				continue
 			}
 			seen[o.UID] = true
@@ -633,6 +638,15 @@ func (ix *Index) searchTEs(v *Viewer, q url.Values, program string) (*plan, *API
 	}
 	timed := func(tf timeFilter) bool { return q.Get(tf.after) != "" || q.Get(tf.before) != "" }
 	p.needData = timed(enrolled) || !byCreated
+	// An order by enrolment date takes, of the person's enrollments in the program that
+	// pass the filters, the earliest ascending and the latest descending, as central
+	// (JdbcTrackedEntityStore's DISTINCT ON, 2.42.7.1 and 2.43.3).
+	byEnrolled, latest := orderedBy(q.Get("order"), "enrolledAt")
+	if byEnrolled && program == "" {
+		return nil, badRequest("Program is required when ordering by enrollment.enrollmentDate")
+	}
+	p.everyRow = byEnrolled
+	enrolledAt := map[string]string{}
 	p.keep = func(o, enr *Obj) (bool, *APIError) {
 		if enr != nil {
 			if ok, err := enrolled.match(enr.Data, q); err != nil || !ok {
@@ -645,19 +659,44 @@ func (ix *Index) searchTEs(v *Viewer, q url.Values, program string) (*plan, *API
 				return false, nil
 			}
 		}
-		return ix.updatedMatch(v, o, upd, q)
+		ok, err := ix.updatedMatch(v, o, upd, q)
+		if ok && byEnrolled {
+			at := Str(enr.Data, "enrolledAt")
+			if cur, seen := enrolledAt[o.UID]; !seen || (latest && at > cur) || (!latest && at < cur) {
+				enrolledAt[o.UID] = at
+			}
+		}
+		return ok, err
 	}
 	p.finish = func(out []*Obj) ([]*Obj, *APIError) {
-		sortObjs(out, q.Get("order"), func(o *Obj, attr string) string {
-			// An attribute this user may not read orders as if empty (review R-03).
-			if v.Catalog == nil || !v.Catalog.ReadableAttribute(v.Access, o.TET, attr) {
-				return ""
+		sortObjs(out, q.Get("order"), func(o *Obj, field string) (string, bool) {
+			if field == "enrolledAt" {
+				return enrolledAt[o.UID], true
 			}
-			return attrValues(o.Data, "attributes", "attribute")[attr]
+			return attrOrder(v, o, o.TET, field), valueOrder(field)
 		})
 		return out, nil
 	}
 	return p, nil
+}
+
+// attrOrder is the value a person sorts by in an order by this attribute; one this
+// user may not read orders as if empty (review R-03).
+func attrOrder(v *Viewer, te *Obj, tet, attr string) string {
+	if te == nil || v.Catalog == nil || !v.Catalog.ReadableAttribute(v.Access, tet, attr) {
+		return ""
+	}
+	return attrValues(te.Data, "attributes", "attribute")[attr]
+}
+
+// orderedBy reports whether order names this field, and whether descending.
+func orderedBy(order, field string) (ok, desc bool) {
+	for _, p := range splitList(order) {
+		if f, desc := orderKey(p); f == field {
+			return true, desc
+		}
+	}
+	return false, false
 }
 
 func (ix *Index) searchEnrollments(v *Viewer, q url.Values, program string) (*plan, *APIError) {
@@ -919,32 +958,60 @@ func (ix *Index) searchEvents(v *Viewer, q url.Values, program string) (*plan, *
 		return nil, err
 	}
 	byValue := len(filters) > 0
+	var byEnrollment, byPerson, inGo bool // what an order needs beside the events' plain fields
 	for _, p := range splitList(q.Get("order")) {
-		f, _, _ := strings.Cut(p, ":")
-		byValue = byValue || valueOrder(f)
+		f, _ := orderKey(p)
+		switch {
+		case f == "createdBy" || f == "updatedBy":
+			// Central orders these by its stored user record, numeric database id first.
+			return nil, &APIError{Status: 503, Message: "needs connection: order by " + f + " is not supported offline", Param: "order=" + f}
+		case f == "enrolledAt" || f == "enrollmentStatus" || f == "followUp":
+			byEnrollment, inGo = true, true
+		case valueOrder(f) && knownAttribute(v.Catalog, f):
+			byPerson, inGo = true, true
+		case valueOrder(f) || f == "assignedUser" || f == "assignedUserDisplayName":
+			byValue = true
+		}
 	}
+	inGo = inGo || byValue
 	var finish func([]*Obj) ([]*Obj, *APIError)
-	if byValue {
-		// Data value filters and ordering read the full payloads: of everything else
-		// that matched, in one go.
+	if inGo {
+		// Data value filters and ordering read the full payloads, and orders by fields
+		// of the enrollment or person those: of everything else that matched, in one go.
 		finish = func(cands []*Obj) ([]*Obj, *APIError) {
-			ix.prefetch(v, cands, ParseFields("dataValues"))
-			var out []*Obj
-			for _, o := range cands {
-				vals := attrValues(ix.fullFor(v, o), "dataValues", "dataElement")
-				match := true
-				for i, f := range filters {
-					if !f.matchDataValue(vals, kinds[i]) {
-						match = false
-						break
+			if byValue {
+				ix.prefetch(v, cands, ParseFields("dataValues"))
+			}
+			out := cands
+			if len(filters) > 0 {
+				out = nil
+				for _, o := range cands {
+					vals := attrValues(ix.fullFor(v, o), "dataValues", "dataElement")
+					match := true
+					for i, f := range filters {
+						if !f.matchDataValue(vals, kinds[i]) {
+							match = false
+							break
+						}
+					}
+					if match {
+						out = append(out, o)
 					}
 				}
-				if match {
-					out = append(out, o)
+			}
+			var uids []string
+			for _, o := range out {
+				if byEnrollment {
+					uids = append(uids, o.Enrollment)
+				}
+				if byPerson {
+					uids = append(uids, o.TE)
 				}
 			}
-			sortObjs(out, q.Get("order"), func(o *Obj, de string) string {
-				return attrValues(ix.fullFor(v, o), "dataValues", "dataElement")[de]
+			slices.Sort(uids)
+			related := ix.GetMany(slices.Compact(uids))
+			sortObjs(out, q.Get("order"), func(o *Obj, field string) (string, bool) {
+				return ix.eventOrder(v, o, field, related)
 			})
 			return out, nil
 		}
@@ -967,6 +1034,44 @@ func (ix *Index) searchEvents(v *Viewer, q url.Values, program string) (*plan, *
 		}
 	}
 	return p, nil
+}
+
+// eventOrder is what an event sorts by for an order that is not a plain field of the
+// event (false for one that is), as central's columns are (JdbcEventStore's
+// ORDERABLE_FIELDS, 2.42.7.1; JdbcTrackerEventStore's, 2.43.3): enrolment date, status
+// and follow-up are the enrollment's, an attribute the person's. related holds the
+// events' enrollments and persons.
+func (ix *Index) eventOrder(v *Viewer, o *Obj, field string, related map[string]*Obj) (string, bool) {
+	ofEnrollment := func(k string) (string, bool) {
+		if e := related[o.Enrollment]; e != nil {
+			return valueText(e.Data[k]), true
+		}
+		return "", true
+	}
+	switch field {
+	case "enrolledAt", "followUp":
+		return ofEnrollment(field)
+	case "enrollmentStatus":
+		return ofEnrollment("status")
+	case "assignedUser":
+		return Str(asM(ix.fullFor(v, o)["assignedUser"]), "username"), true
+	case "assignedUserDisplayName":
+		u := asM(ix.fullFor(v, o)["assignedUser"])
+		if Str(u, "firstName") == "" || Str(u, "surname") == "" {
+			return Str(u, "displayName"), true
+		}
+		return Str(u, "firstName") + " " + Str(u, "surname"), true
+	}
+	if !valueOrder(field) {
+		return "", false
+	}
+	if knownAttribute(v.Catalog, field) {
+		if te := related[o.TE]; te != nil {
+			return attrOrder(v, te, te.TET, field), true
+		}
+		return "", true
+	}
+	return attrValues(ix.fullFor(v, o), "dataValues", "dataElement")[field], true
 }
 
 func (ix *Index) searchRelationships(v *Viewer, q url.Values) ([]*Obj, *APIError) {
@@ -1019,36 +1124,41 @@ func checkProgramAttributes(c *access.Catalog, program string, filters []valueFi
 	for _, a := range c.TETAttributes[p.TET] {
 		allowed[a.ID] = true
 	}
-	known := func(uid string) bool {
-		if c.TypeAttributes[uid] {
-			return true
-		}
-		for _, attrs := range c.TETAttributes {
-			if slices.ContainsFunc(attrs, func(a access.AttrMeta) bool { return a.ID == uid }) {
-				return true
-			}
-		}
-		for _, pm := range c.Programs {
-			if slices.ContainsFunc(pm.Attributes, func(a access.AttrMeta) bool { return a.ID == uid }) {
-				return true
-			}
-		}
-		return false
-	}
 	refuse := func(uid, what string) *APIError {
 		return &APIError{Status: 400, Code: "E1003", Message: fmt.Sprintf("Tracked entity attribute '%s' cannot be used to %s, "+
 			"it is not an attribute of program '%s' or its tracked entity type.", uid, what, program)}
 	}
 	for _, f := range filters {
-		if !allowed[f.uid] && known(f.uid) {
+		if !allowed[f.uid] && knownAttribute(c, f.uid) {
 			return refuse(f.uid, "filter")
 		}
 	}
 	for _, o := range splitList(order) {
-		f, _, _ := strings.Cut(o, ":")
-		if f = strings.TrimSpace(f); valueOrder(f) && !allowed[f] && known(f) {
+		if f, _ := orderKey(o); valueOrder(f) && !allowed[f] && knownAttribute(c, f) {
 			return refuse(f, "order by")
 		}
 	}
 	return nil
+}
+
+// knownAttribute reports whether the catalog knows uid as a tracked entity attribute.
+func knownAttribute(c *access.Catalog, uid string) bool {
+	if c == nil {
+		return false
+	}
+	is := func(a access.AttrMeta) bool { return a.ID == uid }
+	if c.TypeAttributes[uid] {
+		return true
+	}
+	for _, attrs := range c.TETAttributes {
+		if slices.ContainsFunc(attrs, is) {
+			return true
+		}
+	}
+	for _, pm := range c.Programs {
+		if slices.ContainsFunc(pm.Attributes, is) {
+			return true
+		}
+	}
+	return false
 }

@@ -30,15 +30,16 @@ const discardAction = "discard"
 // central answers 404 alike for a record it deleted and for one the author may not
 // see (review R-47), and a tombstone would take a live record from every user. Real
 // deletions reach the hub by the pull and closeMoot. A registration refused with
-// NO_ANSWER is kept too, since central may have taken it: a Resend gets its answer. Its update time is the hub's
-// now, in central's time, so that download includes it. The refused outbox entries
-// are marked discarded, and their issues close at the next report. An aggregate edit's
+// NO_ANSWER is kept too, since central may have taken it: a Resend gets its answer. The
+// tombstone's update time is the hub's now, in central's time, so that download
+// includes it. The refused outbox entries are marked discarded, and their issues close at the next report. An aggregate edit's
 // entry is marked discarded only: the stored form left the edit out at the refusal.
 // A superseded save (central's version changed after the refusal) keeps the copy it
-// has, which is central's; so does an object the hub holds as central's, and one with a
-// later save still waiting keeps the copy that save made, and one central never had that
-// another save still holds as refused stays refused, for that one. It returns why some
-// saves were not discarded ("" when all were).
+// has, which is central's; so does an object the hub holds as central's. One with a
+// later save still waiting keeps the copy that save made, and one central never had
+// that another save still holds as refused stays refused, for that one. The person of
+// a discarded enrollment gets central's attribute values again (takeBackAttributes).
+// It returns why some saves were not discarded ("" when all were).
 func (w *Worker) discard(ctx context.Context, issues []*refusal.Refusal) (string, error) {
 	h := w.H
 	author := map[string]int64{} // by object: the author of its newest refusal
@@ -90,7 +91,7 @@ func (w *Worker) discard(ctx context.Context, issues []*refusal.Refusal) (string
 		if err != nil {
 			return "", err
 		}
-		var keep []*tracker.Obj
+		var keep, gavePerson []*tracker.Obj
 		for _, o := range objs {
 			if failed[o.UID] == "" && have[o.UID] == nil && !(o.Origin == store.OriginLocal && h.Store.NeverOnCentral(o.UID)) {
 				failed[o.UID] = "central does not show this record to " + name + ": deleted, or no access"
@@ -98,15 +99,27 @@ func (w *Worker) discard(ctx context.Context, issues []*refusal.Refusal) (string
 				failed[o.UID] = "central gave this save no answer and does not show the record to " + name +
 					", but may have it: resend it first"
 			}
+			gave := w.gaveAttributes(o)
+			if gave && failed[o.UID] == "" && have[o.TE] == nil {
+				failed[o.UID] = "central does not show its person to " + name + ": deleted, or no access"
+			}
 			if failed[o.UID] != "" {
 				why = append(why, fmt.Sprintf("%s %s kept: %s", o.Kind, o.UID, failed[o.UID]))
 				continue
 			}
 			keep = append(keep, o)
+			if gave {
+				gavePerson = append(gavePerson, o)
+			}
 			slog.Info("refused save discarded", "uid", o.UID, "kind", o.Kind, "central", have[o.UID] != nil)
 		}
 		if err := w.replaceRefused(a, keep, have); err != nil {
 			return "", err
+		}
+		for _, o := range gavePerson {
+			if err := w.takeBackAttributes(a, o, have[o.TE]); err != nil {
+				return "", err
+			}
 		}
 		for _, o := range keep {
 			done[o.UID] = true
@@ -143,6 +156,28 @@ func (w *Worker) replaceRefused(author int64, objs []*tracker.Obj, have map[stri
 		items = append(items, &tracker.Item{Kind: o.Kind, UID: o.UID, Data: data})
 	}
 	_, err := h.StoreCentral(author, flat(items), core.Answer{From: core.Discarded, Objects: replaced})
+	return err
+}
+
+// gaveAttributes reports whether the hub's copy of the person has the attribute values
+// sent under this refused enrollment (tracker.Importer). A person with a change of
+// their own, waiting or refused, is left out: that change decides their copy.
+func (w *Worker) gaveAttributes(o *tracker.Obj) bool {
+	if attrs, _ := w.H.Index.Full(o)["attributes"].([]any); o.Kind != store.KindEnrollment || len(attrs) == 0 {
+		return false
+	}
+	p := w.H.Index.Get(o.TE)
+	return p != nil && !p.Deleted && (p.SyncState == store.SyncSynced || p.SyncState == store.SyncSuperseded)
+}
+
+// takeBackAttributes gives the person of a discarded enrollment central's values of the
+// program's attributes again (review O-18). No pull may bring them, as nothing changed
+// on central, and searches and the unique check would go on using the refused ones.
+// person is central's version, read with the enrollment.
+func (w *Worker) takeBackAttributes(author int64, o *tracker.Obj, person tracker.M) error {
+	person["updatedAt"] = w.H.CentralTime(time.Now()) // for Android's next download, as replaceRefused
+	_, err := w.H.StoreCentral(author, flat([]*tracker.Item{{Kind: store.KindTrackedEntity, UID: o.TE, Data: person}}),
+		core.Answer{From: core.Discarded, Program: o.Program})
 	return err
 }
 
