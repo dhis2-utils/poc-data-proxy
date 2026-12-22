@@ -3,6 +3,7 @@ package testkit
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
 	"sort"
@@ -100,11 +101,16 @@ func ReadTruth(c *Central, facility string, programs, tets, eventPrograms []stri
 	return t, nil
 }
 
+// teFields is what the oracle asks of a tracked entity. programOwners is among them
+// because it names the programs a person is in: an app asks for it, and the hub once
+// answered with programs central hides from the reader (review O-02).
+const teFields = "trackedEntity,orgUnit,attributes[attribute,value],enrollments[enrollment,program,status,orgUnit],programOwners[orgUnit,program]"
+
 // Queries is the generator: for each program, the searches the Capture apps make and
 // variations on them. samples gives a value of the program's search attribute and of
 // its unique attribute found in the data, and a tracked entity to read singly.
 func Queries(m *Manifest, p Program, sample map[string]string) []Query {
-	te := "trackedEntity,orgUnit,attributes[attribute,value],enrollments[enrollment,program,status,orgUnit]"
+	te := teFields
 	en := "enrollment,trackedEntity,program,status,orgUnit"
 	ev := "event,trackedEntity,enrollment,programStage,orgUnit,status,dataValues[dataElement,value]"
 	enc := func(kind string, v url.Values) string { return "/api/tracker/" + kind + "?" + v.Encode() }
@@ -228,7 +234,7 @@ func EventQueries(m *Manifest, p Program, sampleEvent string) []Query {
 // SinceQueries is what Android's incremental sync asks of a tracker program: the
 // people and the events changed after each watermark in cuts (central's own times).
 func SinceQueries(m *Manifest, p Program, cuts []string) []Query {
-	te := "trackedEntity,orgUnit,attributes[attribute,value],enrollments[enrollment,program,status,orgUnit]"
+	te := teFields
 	ev := "event,trackedEntity,enrollment,programStage,orgUnit,status,dataValues[dataElement,value]"
 	var qs []Query
 	for _, cut := range cuts {
@@ -273,26 +279,23 @@ func Judge(truth *Truth, q Query, user string, cStatus int, cBody []byte, hStatu
 // JudgeSince judges an incremental query (Query.Unfiltered). visible is what central
 // shows the same user for the unfiltered request. An object the hub returns that
 // central's incremental answer leaves out is not a leak when the user sees it anyway:
-// the hub errs towards re-sending (W1). Everything central returns the hub must return
+// the hub errs towards re-sending (W1). The programs it names for a person are then held
+// to visible, the only answer of central's that has the person. Everything central returns the hub must return
 // too, as for any list: a sync that misses a change loses it on the device.
-func JudgeSince(truth *Truth, q Query, user string, cStatus int, cBody []byte, hStatus int, hBody []byte, visible map[string]bool) Outcome {
+func JudgeSince(truth *Truth, q Query, user string, cStatus int, cBody []byte, hStatus int, hBody []byte, visible map[string]map[string]any) Outcome {
 	return judge(truth, q, user, cStatus, cBody, hStatus, hBody, visible)
 }
 
-// VisibleIn returns the UIDs of a list answer, for JudgeSince.
-func VisibleIn(q Query, body []byte) map[string]bool {
+// VisibleIn returns the objects of a list answer by UID, for JudgeSince.
+func VisibleIn(q Query, body []byte) map[string]map[string]any {
 	its, err := items(q, body)
 	if err != nil {
 		return nil
 	}
-	out := map[string]bool{}
-	for uid := range its {
-		out[uid] = true
-	}
-	return out
+	return its
 }
 
-func judge(truth *Truth, q Query, user string, cStatus int, cBody []byte, hStatus int, hBody []byte, visible map[string]bool) Outcome {
+func judge(truth *Truth, q Query, user string, cStatus int, cBody []byte, hStatus int, hBody []byte, visible map[string]map[string]any) Outcome {
 	o := Outcome{User: user, Path: q.Path, Central: cStatus, Hub: hStatus}
 	hItems, herr := items(q, hBody)
 	cItems, cerr := items(q, cBody)
@@ -347,10 +350,21 @@ func judge(truth *Truth, q Query, user string, cStatus int, cBody []byte, hStatu
 			expected[uid] = truth.narrow(q.Kind, uid, it)
 		}
 	}
-	var leaks, extra, missing, differs, margin []string
+	var leaks, extra, missing, differs, margin, hidden []string
 	for uid, it := range hItems {
+		shown := cItems[uid]
+		if shown == nil {
+			shown = visible[uid]
+		}
+		if shown != nil {
+			if ps := HiddenPrograms("programOwners", it, shown); len(ps) > 0 {
+				leaks = append(leaks, uid)
+				hidden = append(hidden, fmt.Sprintf("%s in %v", uid, ps))
+				continue
+			}
+		}
 		switch {
-		case cItems[uid] == nil && visible[uid]:
+		case cItems[uid] == nil && visible[uid] != nil:
 			margin = append(margin, uid)
 		case cItems[uid] == nil:
 			leaks = append(leaks, uid)
@@ -380,6 +394,10 @@ func judge(truth *Truth, q Query, user string, cStatus int, cBody []byte, hStatu
 	switch {
 	case len(leaks) > 0:
 		o.Verdict, o.Objects = Leak, leaks
+		if len(hidden) > 0 {
+			sort.Strings(hidden)
+			o.Detail = fmt.Sprintf("programOwners names programs central does not: %v", hidden)
+		}
 	case len(missing) > 0:
 		o.Verdict, o.Objects = Missing, missing
 	case len(differs) > 0:
@@ -406,6 +424,26 @@ func judge(truth *Truth, q Query, user string, cStatus int, cBody []byte, hStatu
 		o.Detail = strings.TrimSpace(o.Detail + fmt.Sprintf("\nhub also has %d object(s) the facility does not own: %v", len(extra), extra))
 	}
 	return o
+}
+
+// HiddenPrograms returns the programs that a list (programOwners, enrollments) of the
+// hub's tracked entity names and central's does not: a leak, whatever the facility
+// owns, since the program alone says what the person is treated for.
+func HiddenPrograms(list string, hub, central map[string]any) []string {
+	named := map[any]bool{}
+	for _, x := range asAnyList(central[list]) {
+		if m, ok := x.(map[string]any); ok {
+			named[m["program"]] = true
+		}
+	}
+	var out []string
+	for _, x := range asAnyList(hub[list]) {
+		if m, ok := x.(map[string]any); ok && !named[m["program"]] {
+			out = append(out, fmt.Sprint(m["program"]))
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // orderMismatch compares the UID sequences of central's and the hub's item lists when
@@ -499,30 +537,32 @@ func pageBoundary(q Query, cBody []byte) (field, value string, ok bool) {
 	return field, fmt.Sprint(last), true
 }
 
-// narrow drops from a tracked entity the enrollments of programs the facility does not
-// own it for (the hub holds only the facility's data) and of programs outside the
-// manifest. It is applied to both answers.
+// narrow drops from a tracked entity the enrollments and the program owners of
+// programs the facility does not own it for (the hub holds only the facility's data)
+// and of programs outside the manifest. It is applied to both answers.
 func (t *Truth) narrow(kind, uid string, o map[string]any) map[string]any {
-	enrs, ok := o["enrollments"].([]any)
-	if kind != "trackedEntities" || !ok {
+	if kind != "trackedEntities" {
 		return o
 	}
-	out := map[string]any{}
-	for k, v := range o {
-		out[k] = v
-	}
-	kept := []any{}
-	for _, e := range enrs {
-		em, _ := e.(map[string]any)
-		p, _ := em["program"].(string)
-		// Only programs the oracle knows are judged: enrollments in others (for instance
-		// programs a user reads only through data sharing, without their metadata) are
-		// left out on both sides.
-		if owned, known := t.Owned[p]; known && owned[uid] {
-			kept = append(kept, e)
+	out := maps.Clone(o)
+	for _, list := range []string{"enrollments", "programOwners"} {
+		all, ok := o[list].([]any)
+		if !ok {
+			continue
 		}
+		kept := []any{}
+		for _, x := range all {
+			m, _ := x.(map[string]any)
+			p, _ := m["program"].(string)
+			// Only programs the oracle knows are judged: enrollments in others (for instance
+			// programs a user reads only through data sharing, without their metadata) are
+			// left out on both sides.
+			if owned, known := t.Owned[p]; known && owned[uid] {
+				kept = append(kept, x)
+			}
+		}
+		out[list] = kept
 	}
-	out["enrollments"] = kept
 	return out
 }
 

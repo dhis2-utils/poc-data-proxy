@@ -193,9 +193,10 @@ func TestPullDoesNotOverwriteSaveInBetween(t *testing.T) {
 }
 
 // A person's attributes central's answer covers but leaves out are cleared on central,
-// and go from the hub's copy too; those it does not cover stay. As Android's SDK reads
-// a download: a pull for a program covers that program's attributes, an answer without
-// a program the person type's and those of the programs the person is enrolled in.
+// and go from the hub's copy too; those it does not cover stay. A pull for a program
+// covers that program's attributes, an answer without a program the person type's, and
+// an enrollment's answer those of its own program. A list the answer leaves out, and a
+// client's save, clear nothing.
 func TestCopyDropsClearedAttributesItCovers(t *testing.T) {
 	e := newEnv(t)
 	e.setup()

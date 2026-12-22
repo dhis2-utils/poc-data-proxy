@@ -309,6 +309,31 @@ func (w *netWriter) once() {
 	}
 }
 
+// register saves until the writer has registered n people, or as many as the hub has
+// reserved values for: offline it gets no more, so waiting for them would never end.
+// Any other registration that fails ends the test.
+func (w *netWriter) register(n int) {
+	w.r.t.Helper()
+	for len(w.mine) < n {
+		w.once()
+		all := w.r.ledger.all()
+		switch last := all[len(all)-1]; {
+		case last.Confirmed || last.Update:
+		case poolEmpty(last):
+			w.r.t.Logf("%d of %d people registered: %s", len(w.mine), n, last.Err)
+			return
+		default:
+			w.r.t.Fatalf("a registration was not confirmed: %d %s", last.Status, last.Err)
+		}
+	}
+}
+
+// poolEmpty reports whether a save failed because the hub has no reserved values left.
+// Any other failed reservation (refused, no answer) is a fault, not an empty pool.
+func poolEmpty(s netSave) bool {
+	return s.Status == 503 && strings.HasPrefix(s.Err, "reserving ") && strings.Contains(s.Err, "no reserved values left")
+}
+
 func (w *netWriter) post(payload map[string]any) (int, string, []byte, error) {
 	st, h, b, err := w.c.Try("POST", tk.SyncImport, payload)
 	return st, h.Get("X-Hub-Mode"), b, err

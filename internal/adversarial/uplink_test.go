@@ -277,7 +277,9 @@ func hubFormValue(c *tk.Client, e *tk.Env, ds, pe, de, coc string) (string, int)
 // central's good certificate for 127.0.0.1; a Front terminates TLS before the Netcut
 // and switches certificates. Must hold: the hub refuses each (no TLS session, so no
 // token or data reaches what presents it), stays offline, says why, and recovers when
-// the good certificate is back; nothing lost or twice.
+// the good certificate is back; nothing lost or twice. Run it on its own against a live
+// central: Go reads the trusted certificates once per process, so after another scenario
+// the test CA is not trusted and setup fails.
 func TestD8BadCertificate(t *testing.T) {
 	ca := tk.NewTestCA(t)
 	t.Setenv("SSL_CERT_FILE", ca.File)

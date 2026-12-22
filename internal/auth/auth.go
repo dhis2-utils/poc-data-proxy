@@ -313,8 +313,9 @@ func (a *Auth) registerOnline(ctx context.Context, username, password string, wi
 }
 
 // sameUser reports whether the username central gives is the one that was typed. DHIS2
-// tells upper from lower case, and drops blanks around a typed username unless a user
-// has exactly that name (UserService.resolveTypedUsername, 2.42 and 2.43).
+// tells upper from lower case. 2.42.7.1 and 2.43.3 refuse blanks around a username;
+// later source drops them unless a user has exactly that name (UserService.
+// resolveTypedUsername), and then central's name is the trimmed one.
 func sameUser(typed, central string) bool {
 	return central != "" && (central == typed || central == strings.TrimSpace(typed))
 }

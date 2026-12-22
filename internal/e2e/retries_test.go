@@ -161,19 +161,6 @@ func TestRetryAppliedOnce(t *testing.T) {
 	}
 }
 
-// retrySince writes a resend instruction with since, as RECOVERY.md tells a manager to
-// after central was restored from a backup taken at since.
-func retrySince(e *env, id string, since time.Time) {
-	r := map[string]any{"id": id, "since": since.UTC().Format(time.RFC3339Nano),
-		"at": time.Now().UTC().Format(time.RFC3339), "by": "hub_admin"}
-	b, _ := json.Marshal(map[string]any{"retries": []any{r}})
-	if e.central.DataStore["facility-hub-admin"] == nil {
-		e.central.DataStore["facility-hub-admin"] = map[string]json.RawMessage{}
-	}
-	e.central.DataStore["facility-hub-admin"]["retries"] = b
-	e.central.SetPublicAccess("facility-hub-admin", "retries", "r-------")
-}
-
 // A Resend signed on a computer whose clock is a year ahead is not taken, and does not
 // block the next manager's (review O-31).
 func TestRetryDatedAheadBlocksNoLaterOne(t *testing.T) {

@@ -44,9 +44,13 @@ func TestLoginCannotTakeOverColleague(t *testing.T) {
 	if st == 200 && me.Username == victim.Username {
 		t.Errorf("%s's session is %s's", attacker.Username, victim.Username)
 	}
-	// A blank after the username, as DHIS2 takes it, still logs in.
-	if st := login(victim.Username+" ", victimPw); st != 200 {
-		t.Errorf("a login with a blank after the username: %d", st)
+	// A blank after the username: the hub gives DHIS2's own answer (401 on 2.42.7.1 and 2.43.3).
+	want, _, err := e.Central.As(victim.Username+" ", victimPw).Do("GET", "/api/me", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := login(victim.Username+" ", victimPw); st != want {
+		t.Errorf("a login with a blank after the username: %d, central %d", st, want)
 	}
 	e.Offline()
 	defer e.Online()

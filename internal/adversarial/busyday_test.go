@@ -435,10 +435,11 @@ func TestM2AuthorKeepsOwnRecordsAfterPush(t *testing.T) {
 	e.Sync()
 	e.Offline()
 	w := &netWriter{r: r, c: nurse, web: true}
-	for len(w.mine) < 8 {
-		w.once()
-	}
+	w.register(8)
 	regs := slices.Clone(w.mine)
+	if len(regs) == 0 {
+		t.Skipf("the hub holds no reserved values of %v: nobody can be registered offline", r.prog.MandatoryGenerated)
+	}
 	e.Online()
 	e.Net.SetDelay(150 * time.Millisecond)
 	done := make(chan error, 1)
@@ -489,6 +490,48 @@ func TestM2AuthorKeepsOwnRecordsAfterPush(t *testing.T) {
 		fmtDur(time.Since(start)), len(regs), reads, local, updates, refused, len(hidden), hidden)
 	if len(hidden) > 0 {
 		t.Errorf("I1/I8: %d of the %d people the nurse registered offline were refused to her by the hub during the cycle after the push", len(hidden), len(regs))
+	}
+}
+
+// The offline registrations end when the hub has given out its reserved values: a
+// program may require a generated ID, and the test hub holds five (tk.Env.Config).
+// Before, the scenario above waited for eight for ever (review O-40).
+func TestRegisterOfflineEndsWithTheReservedValues(t *testing.T) {
+	e := tk.Start(t)
+	e.NeedFake()
+	e.Setup()
+	nurse := e.Web(tk.RoleNurse)
+	nurse.Login()
+	e.Sync()
+	r := &netRun{t: t, e: e, prog: e.M.Primary(), tag: "Zqpool", ledger: &netLedger{}}
+	r.stage, r.de = r.prog.Stages[0], "DeWeight001"
+	r.prog.MandatoryGenerated = []string{r.prog.GeneratedAttr}
+	held := e.App.Hub.Store.CountReservedValues(r.prog.GeneratedAttr, e.App.Hub.CentralTime(time.Now()))
+	e.Offline()
+	w := &netWriter{r: r, c: nurse, web: true}
+	w.register(held + 3)
+	if held == 0 || len(w.mine) != held {
+		t.Fatalf("%d people registered offline with %d reserved values: %s", len(w.mine), held, r.ledger.summary())
+	}
+}
+
+// Only an empty pool ends the registrations quietly: a reservation the hub refuses for
+// another reason is a fault, and M2 would otherwise skip with the wrong reason.
+func TestPoolEmptyOnlyWithoutReservedValues(t *testing.T) {
+	e := tk.Start(t)
+	e.NeedFake()
+	e.Setup()
+	nurse := e.Web(tk.RoleNurse)
+	nurse.Login()
+	e.Sync()
+	r := &netRun{t: t, e: e, prog: e.M.Primary(), tag: "Zqpool", ledger: &netLedger{}}
+	r.stage, r.de = r.prog.Stages[0], "DeWeight001"
+	r.prog.MandatoryGenerated = []string{"NotAnAttr01"}
+	e.Offline()
+	(&netWriter{r: r, c: nurse, web: true}).once()
+	last := r.ledger.all()[0]
+	if last.Status != 403 || last.Confirmed || poolEmpty(last) {
+		t.Errorf("a refused reservation (%d %s) counts as an empty pool: %v", last.Status, last.Err, poolEmpty(last))
 	}
 }
 

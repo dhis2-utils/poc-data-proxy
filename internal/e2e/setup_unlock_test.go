@@ -53,7 +53,7 @@ func TestSetupUserUnlocksWhenLoginAfterSetupFails(t *testing.T) {
 	var failing bool
 	e.central.OnTokenCreate = func(string) { failing = true }
 	e.cSrv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if user, pw, ok := r.BasicAuth(); ok { // DHIS2 drops blanks around a username
+		if user, pw, ok := r.BasicAuth(); ok { // a DHIS2 that drops blanks around a username
 			r.SetBasicAuth(strings.TrimSpace(user), pw)
 		}
 		if failing && r.URL.Path == "/api/me" {

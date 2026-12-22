@@ -4,11 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -108,10 +111,17 @@ func TestOracle(t *testing.T) {
 	var report []tk.Outcome
 	for _, u := range users {
 		direct := e.Central.As(u.name, m.Password)
+		var readable map[string]bool
+		if namesHiddenOwners(m.DHIS2Version) {
+			readable = readablePrograms(t, direct)
+		}
 		for _, q := range queries {
 			cs, cb, err := direct.Do("GET", q.Path, nil)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if readable != nil && cs == 200 {
+				cb = onlyOwnersIn(readable, cb)
 			}
 			hs, hb := u.c.Do("GET", q.Path, nil)
 			var o tk.Outcome
@@ -120,7 +130,7 @@ func TestOracle(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				var visible map[string]bool
+				var visible map[string]map[string]any
 				if vs == 200 {
 					visible = tk.VisibleIn(q, vb)
 				}
@@ -185,6 +195,76 @@ func TestOracle(t *testing.T) {
 		}
 		t.Errorf("%s %s %s (central %d, hub %d) %v %s", o.Verdict, o.User, o.Path, o.Central, o.Hub,
 			short(o.Objects), o.Detail)
+	}
+}
+
+// namesHiddenOwners reports whether this DHIS2 names, in programOwners, programs the
+// reader may not read: DHIS2-22370, fixed in 2.41.12, 2.42.8 and 2.43.3. The hub never
+// does (review O-02), so there the oracle holds it to what a fixed central answers.
+func namesHiddenOwners(version string) bool {
+	parts := strings.Split(version, ".")
+	if len(parts) < 3 {
+		return false
+	}
+	patch, err := strconv.Atoi(parts[2])
+	fixed := map[int]int{41: 12, 42: 8, 43: 3}[compat.ParseMajor(version)]
+	return err == nil && patch < fixed
+}
+
+func readablePrograms(t *testing.T, direct *tk.Central) map[string]bool {
+	t.Helper()
+	st, b, err := direct.Do("GET", "/api/programs?paging=false&fields=id,access%5Bdata%5Bread%5D%5D", nil)
+	var res struct {
+		Programs []struct {
+			ID     string
+			Access struct{ Data struct{ Read bool } }
+		}
+	}
+	if err != nil || st != 200 || json.Unmarshal(b, &res) != nil {
+		t.Fatalf("programs the user may read: %d %v", st, err)
+	}
+	out := map[string]bool{}
+	for _, p := range res.Programs {
+		out[p.ID] = p.Access.Data.Read
+	}
+	return out
+}
+
+// onlyOwnersIn drops the owners of other programs from an answer with one tracked
+// entity or a list of them. Any other answer comes back as it is.
+func onlyOwnersIn(readable map[string]bool, body []byte) []byte {
+	var top map[string]any
+	if json.Unmarshal(body, &top) != nil {
+		return body
+	}
+	list, _ := top["trackedEntities"].([]any)
+	for _, te := range append(slices.Clone(list), top) {
+		te, _ := te.(map[string]any)
+		if owners, ok := te["programOwners"].([]any); ok {
+			te["programOwners"] = slices.DeleteFunc(owners, func(o any) bool {
+				po, _ := o.(map[string]any)
+				p, _ := po["program"].(string)
+				return !readable[p]
+			})
+		}
+	}
+	b, err := json.Marshal(top)
+	if err != nil {
+		return body
+	}
+	return b
+}
+
+func TestOwnersOfAnUnfixedCentral(t *testing.T) {
+	for v, want := range map[string]bool{"2.42.7.1": true, "2.42.8": false, "2.43.2.1": true, "2.43.3": false, "2.41.12": false, "2.44.0": false} {
+		if got := namesHiddenOwners(v); got != want {
+			t.Errorf("%s: %v", v, got)
+		}
+	}
+	const in = `{"trackedEntities":[{"programOwners":[{"program":"Mch"},{"program":"Hiv"}],"trackedEntity":"A"}]}`
+	const want = `{"trackedEntities":[{"programOwners":[{"program":"Mch"}],"trackedEntity":"A"}]}`
+	if got := string(onlyOwnersIn(map[string]bool{"Mch": true, "Hiv": false}, []byte(in))); got != want {
+		t.Errorf("got %s", got)
 	}
 }
 
@@ -317,13 +397,15 @@ func seedOrderTies(t *testing.T, e *tk.Env, m *tk.Manifest, writer *tk.Client) {
 
 // shownWithoutProgram accepts one leak by design (decided 2026-10-28): a person opened
 // with a program central does not show them in for this user (owned elsewhere), whom
-// the hub answers with no enrollment or owner in that program and only attributes
-// central gives the same user without the program. The hub cannot tell "enrolled
+// the hub answers with no enrollment or owner in that program, and only attributes,
+// enrollments' programs and owners' programs central gives the same user without the
+// program. A program central hides stays a leak (review O-02), and so does any leak where
+// central shows the person with the program. The hub cannot tell "enrolled
 // elsewhere" from "not enrolled" for a person it holds without that enrollment, and
 // refusing would stop enrolling a known person offline. Central is asked once more,
 // without the program, only for such an answer.
 func shownWithoutProgram(direct *tk.Central, o tk.Outcome, q tk.Query, hubBody []byte) string {
-	if o.Verdict != tk.Leak || !q.Single || q.Kind != "trackedEntities" || strings.HasPrefix(q.Program, "tet:") {
+	if o.Verdict != tk.Leak || o.Central == 200 || !q.Single || q.Kind != "trackedEntities" || strings.HasPrefix(q.Program, "tet:") {
 		return ""
 	}
 	var hub struct {
@@ -361,6 +443,15 @@ func shownWithoutProgram(direct *tk.Central, o tk.Outcome, q tk.Query, hubBody [
 	if json.Unmarshal(b, &central) != nil {
 		return ""
 	}
+	var hubTE, centralTE map[string]any
+	if json.Unmarshal(hubBody, &hubTE) != nil || json.Unmarshal(b, &centralTE) != nil {
+		return ""
+	}
+	for _, list := range []string{"enrollments", "programOwners"} {
+		if len(tk.HiddenPrograms(list, hubTE, centralTE)) > 0 {
+			return ""
+		}
+	}
 	shown := map[string]string{}
 	for _, a := range central.Attributes {
 		shown[a.Attribute] = a.Value
@@ -371,6 +462,47 @@ func shownWithoutProgram(direct *tk.Central, o tk.Outcome, q tk.Query, hubBody [
 		}
 	}
 	return "a person owned elsewhere opened with that program: the hub shows what central shows without the program, no enrollment (decided 2026-10-28)"
+}
+
+// The excuse for a person owned elsewhere covers what central shows without the program
+// and nothing more: a program central hides, in the owners or the enrollments, stays a
+// leak (review O-02), and so does any leak where central shows the person with the program.
+func TestShownWithoutProgramExcusesNoHiddenProgram(t *testing.T) {
+	const attrs = `"trackedEntity":"A","attributes":[{"attribute":"Name","value":"x"}]`
+	const mch, hiv, tb = `{"program":"Mch","orgUnit":"G"}`, `{"program":"Hiv","orgUnit":"F"}`, `{"program":"Tb","orgUnit":"F"}`
+	answer := func(enrollments, owners string) string {
+		return fmt.Sprintf(`{%s,"enrollments":[%s],"programOwners":[%s]}`, attrs, enrollments, owners)
+	}
+	q := tk.Query{Kind: "trackedEntities", Program: "Mch", Single: true, Path: "/api/tracker/trackedEntities/A?program=Mch"}
+	truth := &tk.Truth{Owned: map[string]map[string]bool{"Mch": {}, "Hiv": {"A": true}, "Tb": {"A": true}}}
+	for _, c := range []struct {
+		name               string
+		status             int    // central's, with the program
+		with, without, hub string // central with and without the program, and the hub
+		excused            bool
+	}{
+		{"nothing of any program", 404, `{}`, answer("", ""), answer("", ""), true},
+		{"an owner central shows without the program", 404, `{}`, answer("", tb), answer("", tb), true},
+		{"an owner central hides", 404, `{}`, answer("", tb), answer("", hiv), false},
+		{"an enrollment central hides", 404, `{}`, answer(tb, tb), answer(hiv, ""), false},
+		{"the program asked for", 404, `{}`, answer("", tb), answer("", mch), false},
+		{"central shows the person, the hub names another program", 200, answer("", mch), answer("", tb), answer("", tb), false},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("program") != "" {
+				t.Errorf("%s: asked central with the program", c.name)
+			}
+			fmt.Fprint(w, c.without)
+		}))
+		o := tk.Judge(truth, q, "u", c.status, []byte(c.with), 200, []byte(c.hub))
+		if o.Verdict != tk.Leak {
+			t.Errorf("%s: %s, want LEAK", c.name, o.Verdict)
+		}
+		if why := shownWithoutProgram(tk.NewCentral(srv.URL, "u", "p"), o, q, []byte(c.hub)); (why != "") != c.excused {
+			t.Errorf("%s: excused %q, want excused %v", c.name, why, c.excused)
+		}
+		srv.Close()
+	}
 }
 
 // acrossPrograms accepts two differences on lists filtered (events, filterAttributes)

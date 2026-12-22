@@ -150,3 +150,85 @@ func TestJudgeHubRefusesTheRequest(t *testing.T) {
 		t.Errorf("hub fails: %s, want DIFFERS", o.Verdict)
 	}
 }
+
+// The program owners of a person (review O-02): a program central does not name is a
+// leak, in whatever order the lists come and whoever owns the person; the owner of a
+// program the facility owns the person in must be there and be central's.
+func TestJudgeProgramOwners(t *testing.T) {
+	q := Query{Kind: "trackedEntities", Program: "Mch", Path: "/api/tracker/trackedEntities?program=Mch&orgUnits=F"}
+	truth := &Truth{Owned: map[string]map[string]bool{"Mch": {"A": true}, "Tb": {"A": true}, "Hiv": {"A": true}, "Opd": {}}}
+	person := func(owners ...string) []byte {
+		list := []any{}
+		for _, o := range owners {
+			p, ou, _ := strings.Cut(o, "@")
+			list = append(list, map[string]any{"program": p, "orgUnit": ou})
+		}
+		b, _ := json.Marshal(map[string]any{"trackedEntities": []any{map[string]any{"trackedEntity": "A", "programOwners": list}}})
+		return b
+	}
+	for _, c := range []struct {
+		name, want   string
+		central, hub []byte
+	}{
+		{"the same, in another order", Match, person("Mch@F", "Tb@F"), person("Tb@F", "Mch@F")},
+		{"a program central hides", Leak, person("Mch@F"), person("Mch@F", "Hiv@F")},
+		{"only the program central hides", Leak, person("Mch@F"), person("Hiv@F")},
+		{"a hidden program the facility does not own", Leak, person("Mch@F"), person("Mch@F", "Opd@G")},
+		{"a hidden program outside the manifest", Leak, person("Mch@F"), person("Mch@F", "Other@F")},
+		{"no owner of the program asked for", Differs, person("Mch@F"), person()},
+		{"another owner", Differs, person("Mch@F"), person("Mch@G")},
+		{"an owner elsewhere the hub does not hold", Match, person("Mch@F", "Opd@G"), person("Mch@F")},
+	} {
+		o := Judge(truth, q, "u", 200, c.central, 200, c.hub)
+		if o.Verdict != c.want {
+			t.Errorf("%s: %s %s, want %s", c.name, o.Verdict, o.Detail, c.want)
+		}
+		if c.want == Leak && !strings.Contains(o.Detail, "programOwners") {
+			t.Errorf("%s: the detail does not name the field: %q", c.name, o.Detail)
+		}
+	}
+}
+
+// Every request for a tracked entity asks for its program owners: a field the oracle
+// never asks for is one it cannot judge (review O-02).
+func TestQueriesAskForProgramOwners(t *testing.T) {
+	m := &Manifest{Facility: OrgUnit{ID: "Fac"}, Programs: []Program{{ID: "Opd", TET: "Person", Stages: []string{"St1"}, SearchAttr: "Name"}}}
+	qs := append(Queries(m, m.Programs[0], map[string]string{"owned": "A", "foreign": "B", "search": "Ann"}),
+		SinceQueries(m, m.Programs[0], []string{"2026-11-01"})...)
+	n := 0
+	for _, q := range qs {
+		u, err := url.Parse(q.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if q.Kind != "trackedEntities" {
+			continue
+		}
+		n++
+		if !strings.Contains(u.Query().Get("fields"), "programOwners[orgUnit,program]") {
+			t.Errorf("does not ask for programOwners: %s", q.Path)
+		}
+	}
+	if n == 0 {
+		t.Fatal("no query for tracked entities")
+	}
+}
+
+// A person the hub re-sends within the day's margin is not in central's incremental
+// answer, so the programs the hub names for them are held to the unfiltered one.
+func TestJudgeSinceProgramOwners(t *testing.T) {
+	base := "/api/tracker/trackedEntities?orgUnits=F&paging=false&program=Mch"
+	q := Query{Kind: "trackedEntities", Program: "Mch", Path: base + "&updatedAfter=2026-11-01", Unfiltered: base}
+	truth := &Truth{Owned: map[string]map[string]bool{"Mch": {"A": true}, "Hiv": {"A": true}}}
+	const none = `{"trackedEntities":[]}`
+	const mch = `{"trackedEntities":[{"trackedEntity":"A","programOwners":[{"program":"Mch","orgUnit":"F"}]}]}`
+	const both = `{"trackedEntities":[{"trackedEntity":"A","programOwners":[{"program":"Mch","orgUnit":"F"},{"program":"Hiv","orgUnit":"F"}]}]}`
+	visible := VisibleIn(q, []byte(mch))
+	if o := JudgeSince(truth, q, "u", 200, []byte(none), 200, []byte(mch), visible); o.Verdict != Match {
+		t.Errorf("re-sent as central shows them: %s %s, want MATCH", o.Verdict, o.Detail)
+	}
+	o := JudgeSince(truth, q, "u", 200, []byte(none), 200, []byte(both), visible)
+	if o.Verdict != Leak || !strings.Contains(o.Detail, "A in [Hiv]") {
+		t.Errorf("re-sent with a program central hides: %s %q, want LEAK naming it", o.Verdict, o.Detail)
+	}
+}
