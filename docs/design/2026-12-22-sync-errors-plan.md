@@ -1,11 +1,11 @@
 # Plan: staff resolve sync errors themselves
 
-Plan of 22 December 2026, for review. Nothing here is built. It carries out the decisions in [2026-12-22-conflict-resolution.md](2026-12-22-conflict-resolution.md), and widens the screen from duplicates to every refused change. The [prototype](2026-12-22-conflict-resolution-prototype.html) shows the approved layout, side by side, with the other errors added to its list.
+Plan of 22 December 2026. Olav answered its three questions the same day ("Decided", below). Nothing here is built. It carries out the decisions in [2026-12-22-conflict-resolution.md](2026-12-22-conflict-resolution.md), and widens the screen from duplicates to every refused change. The [prototype](2026-12-22-conflict-resolution-prototype.html) shows the approved layout, side by side, with the other errors added to its list.
 
 ## In short
 
 1. The hub sends only the values that changed. No screen.
-2. The hub gets two endpoints: list the refused changes, and resolve a duplicate in one step.
+2. The hub gets three endpoints: list the refused changes, resolve a duplicate in one step, and throw a change away.
 3. A DHIS2 app, installed on central and opened through the hub, with one list and three kinds of page: **compare**, **correct** and **wait**.
 4. The hub tells staff after login that something needs them.
 5. Nurses try the app, then the pilot.
@@ -80,16 +80,20 @@ If the connection drops, the refusal stays open and the user presses again. Cent
 
 The other answers need no new endpoint. "A different person" is an ordinary save with the corrected ID: tested by a colleague, and all three refusals closed. "A new episode" is two ordinary saves.
 
-**One change to reads.** Online, a colleague who opens a refused registration in Capture gets "not found" from central. For "Correct in Capture" the hub must answer them from its copy, as it does for the author (`ownRefusedRecord`).
+**One change to reads.** Online, a colleague who opens a refused registration in Capture gets "not found" from central. For "Correct in Capture" the hub must answer them from its copy, as it does for the author (`ownRefusedRecord`). This holds for edits of existing records too: until the change is resolved, colleagues at the facility see the refused values in Capture, not central's. The rule is the same as for the list: read access to the record and write access to its programme.
+
+**Throwing a change away.** `POST /hub/api/refusals/discard`, for the author's own changes, with what they block. It does what a hub manager's Discard does today, and needs the connection, because the hub first reads central's version. A colleague's change can only be resolved, or discarded by a hub manager.
+
+The hub already keeps a discarded entry for 30 days, but nothing shows it. So the app gets a list "Thrown away": what was entered, by whom, and when it was thrown away, for those 30 days. It is for reading only. Someone who regrets it enters the record again from what they see. A "put back" button is left out until someone needs it.
 
 **Not in the first version:** a refused person with relationships. The app says that a hub manager must handle it.
 
-**Tests.** Move as author and as colleague; a user without access to the stage; central unreachable after step 2, then again; a protected programme; two people resolving the same record; a second visit in a stage that allows one; a request from another site is refused.
+**Tests.** Move as author and as colleague; a user without access to the stage; central unreachable after step 2, then again; a protected programme; two people resolving the same record; a second visit in a stage that allows one; a request from another site is refused; staff can discard their own change and not a colleague's; a discarded change can be read for 30 days, and not after.
 
 ## Step 3: the app
 
 - `apps/sync-errors`, App Platform and `@dhis2/ui`, with the same tools as the Facility Hub app and no other libraries.
-- One list, in two groups: "You can resolve" and "Waits for someone else".
+- One list, in two groups: "You can resolve" and "Waits for someone else". Behind a link, "Thrown away".
 - Names of fields, options and programmes come from the DHIS2 API through the hub.
 - Offline: the list, what was entered and "Correct in Capture" work. Comparing waits for the connection.
 - Opened at central's own address, it says to open it at the hub's address.
@@ -110,11 +114,11 @@ Three to five nurses resolve prepared cases in the built app, on a test instance
 
 Two requests to the DHIS2 tracker team: let a merge accept two people enrolled in the same programme, and refuse to delete visits that the request did not name. The compare page gets a list of pairs from central after their answer. For pairs in different programmes the merge works today.
 
-## To decide
+## Decided (Olav, 22 December)
 
-1. **May staff throw away a refused change themselves?** Today only hub managers can. Recommended: yes, for their own changes, after a confirmation. The hub keeps the entry for 30 days. Without this, a mistaken entry stays in the list until a manager acts.
-2. **May a colleague see the refused version in Capture while online?** Recommended: yes. Offline they see it already, and "any colleague may resolve" needs it.
-3. **The app's name.** Recommended: "Sync errors", the words on the hub's page and in Android Capture.
+1. **Staff may throw away their own refused change**, after a confirmation, as long as it is kept for a while. See "Throwing a change away".
+2. **A colleague sees the refused version in Capture while online**, as they do offline.
+3. **The app is called "Sync errors".**
 
 ## What was tested for this plan
 

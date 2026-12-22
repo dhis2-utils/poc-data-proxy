@@ -199,7 +199,7 @@ function D(){const c=C(),s=S(),l=lab(c),same=s.ch==='same';
  ${vs.length?`<h2>Visits</h2>${vs.map(x=>`<div class="visit ${x[3]?'n':''}"><span>${x[0]}</span><span>${x[1]}. ${x[2]}${x[3]?`<br><span class="tag m">${c.src==='hub'?'Yours, not on central yet':'From record B'}</span>`:''}</span></div>`).join('')}`:''}${same&&c.move?`<div style="margin-top:18px">${mvBox()}</div>`:''}</section>
  <aside><div><p>${c.why}</p>${c.q?`<h2 style="margin-top:0">${c.q}</h2>${c.opts.map(o=>opt(o,s)).join('')}`:''}</div>${outBox(c)}</aside></div>`}
 
-function render(f){const l=list();const n=l.filter(c=>!st[c.id].done&&c.fix!=='wait').length;$('app').textContent=src==='hub'?'Facility hub: records to resolve':'Duplicate records on central';$('who').textContent=src==='hub'?`Signed in as Grace, North clinic. ${n} to resolve`:'Signed in as a data manager for the district';
+function render(f){const l=list();const n=l.filter(c=>!st[c.id].done&&c.fix!=='wait').length;$('app').textContent=src==='hub'?'Sync errors':'Duplicate records on central';$('who').textContent=src==='hub'?`Signed in as Grace, North clinic. ${n} to resolve`:'Signed in as a data manager for the district';
  if(!l.includes(C())){cur=l[0].id}$('off').hidden=online||!!C().fix;$('m').innerHTML=[A,B,D][v]();$('vn').textContent=V[v][1];$('src').textContent=src==='hub'?'Show: central duplicates':'Show: hub cases';$('net').textContent=online?'Go offline':'Go online';$('net').hidden=src!=='hub';
  $('sends').hidden=!tech;$('sends').textContent=`${C().code}\n\n${outcome(C()).T.join('\n')}`;
  const qc=document.querySelector('.q [aria-current=true]');if(qc)qc.parentNode.scrollLeft=qc.offsetLeft-qc.parentNode.offsetLeft-16;
