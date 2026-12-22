@@ -171,10 +171,10 @@ func (w *Worker) Cycle(ctx context.Context) error {
 	return err
 }
 
-func (w *Worker) cycle(ctx context.Context) error {
+func (w *Worker) cycle(ctx context.Context) (err error) {
 	h := w.H
 	var errs []error
-	_, err := h.RefreshServerVersion(ctx, h.HubAuth())
+	_, err = h.RefreshServerVersion(ctx, h.HubAuth())
 	if central.Status(err) == http.StatusUnauthorized {
 		// The hub's token is refused (deleted on central): a new one now, with the hub's
 		// own account, rather than near its expiry. Shown on the hub page until it works.
@@ -204,6 +204,14 @@ func (w *Worker) cycle(ctx context.Context) error {
 		h.DropTokens(ctx)
 		return nil
 	}
+	// The heartbeat goes whatever stops the steps below, as long as central answers:
+	// managers took a hub whose push or pull kept failing for one switched off (review
+	// O-08).
+	defer func() {
+		if !central.IsNetwork(err) || (h.Online() && h.Monitor.Probe(ctx, h.Central.BaseURL())) {
+			w.heartbeat(ctx)
+		}
+	}()
 	// The push first: what staff saved offline goes before the hub's own housekeeping,
 	// which on a link that keeps dropping may never finish (docs/ADVERSARIAL-TESTING.md,
 	// D11). Central decides on each save whatever the hub knows of access.
@@ -287,7 +295,6 @@ func (w *Worker) cycle(ctx context.Context) error {
 	if err := w.publishTokens(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("registry tokens: %w", err))
 	}
-	w.heartbeat(ctx)
 	return errors.Join(errs...)
 }
 

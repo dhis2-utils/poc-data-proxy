@@ -67,12 +67,23 @@ func (h *Hub) StoreCentral(userID int64, payload tracker.M, a Answer) ([]string,
 	}
 	// The payload is the client's: what the hub owns stays the hub's (review R-02).
 	tracker.StripHubOwned(payload, h.CentralTime(time.Now()))
-	// Central took a newer version of these objects from this save: their refusals
-	// close, and what waited for them is sent again, as a retry from the Facility Hub
-	// app sends it. A superseded refusal stays open for a hub manager.
-	waiting := h.Refusals.Waiting(persistedOnly(a.Objects))
+	// Central took a newer version of these objects from this save: the refusals it
+	// covers close (refusal.Accepted), and what waited for the objects is sent again, as
+	// a retry from the Facility Hub app sends it.
+	waiting, werr := h.Refusals.Waiting(persistedOnly(a.Objects))
+	if werr != nil {
+		slog.Error("reading what waits for the saved objects", "err", werr) // it stays refused, to resend
+	}
 	uids, err := h.upsertCentral(userID, payload, a)
-	if n, _ := h.Refusals.Release(waiting); n > 0 {
+	for _, it := range tracker.Flatten(payload) {
+		if !a.Objects[it.UID] {
+			continue
+		}
+		if err := h.Refusals.Accepted(store.SavedOnline, it); err != nil {
+			slog.Error("closing the refusals an online save covers", "uid", it.UID, "err", err) // they stay open
+		}
+	}
+	if n, _ := h.Refusals.Resend(waiting, 0); n > 0 {
 		h.TriggerSync()
 	}
 	if err == nil {
@@ -420,6 +431,74 @@ func (h *Hub) persistImport(userID int64, out *tracker.ImportOutcome, params str
 		h.Index.Put(o)
 	}
 	return seq, nil
+}
+
+// RestoreSaves puts back the saves copied to the USB stick, as pending, with the hub's
+// copies of what they created here, so that staff see it before the push and a refusal
+// finds it; a copy is refused where the save was refused before. An edit of a record
+// central has gets no copy: the save holds only the fields the client sent, and a copy of
+// those alone would hide the rest of the record until the push. The pull brings that
+// record, and the push sends the edit whatever copy the hub holds by then
+// (sync.pushEntry). It returns the saves put back.
+//
+// It runs before Unlock reads the runtime, which ImportState has just put back.
+func (h *Hub) RestoreSaves(entries []*store.RawOutbox) (int, error) {
+	rt := &Runtime{}
+	if b, err := h.Store.State("runtime"); err != nil {
+		return 0, err
+	} else if err := json.Unmarshal(b, rt); b != nil && err != nil {
+		return 0, err
+	}
+	if rt.Catalog != nil {
+		rt.Catalog.Index()
+	}
+	copies := map[string]*tracker.Obj{}
+	var objs []*tracker.Obj
+	for _, e := range entries {
+		if e.Kind != store.OutboxTracker || rt.Catalog == nil {
+			continue
+		}
+		b, err := h.Store.OpenOutboxPayload(e.Seq, e.PayloadEnc)
+		var payload tracker.M
+		if err != nil || json.Unmarshal(b, &payload) != nil {
+			continue // the push refuses it as damaged
+		}
+		im := &tracker.Importer{Ix: h.Index, V: &tracker.Viewer{Facility: rt.Facility, Catalog: rt.Catalog}, DefaultAOC: rt.DefaultAOC}
+		im.Now = store.ParseTime(e.CreatedAt).In(h.centralZone())
+		if u, _ := h.Store.UserByID(e.UserID); u != nil {
+			im.Username, im.UserUID = u.Username, u.UserUID
+		}
+		for _, it := range tracker.Flatten(payload) {
+			old, refused := copies[it.UID], false
+			if !slices.ContainsFunc(e.Objects, func(r store.OutboxRef) bool {
+				refused = refused || r.UID == it.UID && r.State == store.ObjectRefused
+				return r.UID == it.UID && r.State != store.ObjectDone && (r.Created || old != nil)
+			}) {
+				continue
+			}
+			o := im.Restore(it, old, func(uid string) *tracker.Obj { return copies[uid] })
+			if o == nil {
+				continue
+			}
+			if refused && (old == nil || old.SyncState == store.SyncRejected) {
+				o.SyncState = store.SyncRejected // no save of it waits
+			}
+			if o.Slot == 0 {
+				o.Slot = h.Index.SlotFor(o.UID)
+			}
+			if old == nil {
+				objs = append(objs, o)
+			} else {
+				objs[slices.Index(objs, old)] = o
+			}
+			copies[it.UID] = o
+		}
+	}
+	stored := make([]*store.Object, len(objs))
+	for i, o := range objs {
+		stored[i] = o.ToStore()
+	}
+	return h.Store.RestoreOutbox(entries, stored)
 }
 
 // RemoveVisibilityExcept drops userID from central-origin objects of the given

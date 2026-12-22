@@ -360,7 +360,7 @@ func OutgoingReports(reps []ErrorReport, sent []string) []ErrorReport {
 // OutgoingMessage is an issue message safe to leave the hub: the error codes when
 // central sent error reports, a message the hub wrote itself, or a fixed text.
 func OutgoingMessage(msg string, reps []ErrorReport) string {
-	if msg == NoLoginMessage {
+	if msg == NoLoginMessage || msg == NoAnswerMessage || msg == DamagedMessage {
 		return msg
 	}
 	if len(reps) > 0 {
@@ -388,6 +388,12 @@ func OutgoingMessage(msg string, reps []ErrorReport) string {
 const (
 	NoLoginCode    = "NO_LOGIN"
 	NoLoginMessage = "author could not log in online for 7 days after central stopped accepting their token (disabled, deleted or token expired)"
+	// A save central never answered for a day while it answered other requests (sync,
+	// noAnswer), and one whose data the hub's disk damaged.
+	NoAnswerCode    = "NO_ANSWER"
+	NoAnswerMessage = "central gave no answer to this save for a day, while it answered other requests"
+	DamagedCode     = "DAMAGED"
+	DamagedMessage  = "the save is damaged on the hub's disk and cannot be sent"
 )
 
 var (

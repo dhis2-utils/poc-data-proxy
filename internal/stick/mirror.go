@@ -246,6 +246,11 @@ func Stage(usbDir, dataDir, id, username, password string, centralOK func(string
 		filepath.Join(c.Dir, "state.rec"): filepath.Join(staging, "state.rec")}
 	recs, _ := filepath.Glob(filepath.Join(c.Dir, "outbox", "*.rec"))
 	for _, r := range recs {
+		// One save the stick no longer reads does not keep the others from being restored.
+		if err := readable(r); err != nil {
+			slog.Error("a save on the USB stick cannot be read: not put back", "file", filepath.Base(r), "err", err)
+			continue
+		}
 		copies[r] = filepath.Join(staging, "outbox", filepath.Base(r))
 	}
 	for src, dst := range copies {
@@ -323,7 +328,8 @@ func (s *Stick) replay() error {
 	}
 	if err != nil {
 		slog.Error("restoring the hub's state from the USB stick", "err", err)
-		return fmt.Errorf("restoring the hub's state from the USB stick: %w", err)
+		// %v: the copy does not open, not the hub's store (core.IsStoreDamage).
+		return fmt.Errorf("restoring the hub's state from the USB stick: %v", err)
 	}
 	files, _ := filepath.Glob(filepath.Join(staging, "outbox", "*.rec"))
 	var entries []*store.RawOutbox
@@ -342,7 +348,7 @@ func (s *Stick) replay() error {
 		entries = append(entries, &e)
 	}
 	slices.SortFunc(entries, func(a, b *store.RawOutbox) int { return int(a.Seq - b.Seq) })
-	n, err := s.H.Store.RestoreOutbox(entries)
+	n, err := s.H.RestoreSaves(entries)
 	if err != nil {
 		slog.Error("restoring saves from the USB stick", "err", err)
 		return fmt.Errorf("restoring saves from the USB stick: %w", err)
@@ -359,6 +365,12 @@ func modTime(p string) time.Time {
 		return fi.ModTime()
 	}
 	return time.Time{}
+}
+
+// readable reads p to its end, which finds a bad sector anywhere in it.
+func readable(p string) error {
+	_, err := os.ReadFile(p)
+	return err
 }
 
 func syncFile(p string) error {

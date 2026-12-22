@@ -29,13 +29,16 @@ const discardAction = "discard"
 // download drops the record. Any other object central does not show is kept refused:
 // central answers 404 alike for a record it deleted and for one the author may not
 // see (review R-47), and a tombstone would take a live record from every user. Real
-// deletions reach the hub by the pull and closeMoot. Its update time is the hub's
+// deletions reach the hub by the pull and closeMoot. A registration refused with
+// NO_ANSWER is kept too, since central may have taken it: a Resend gets its answer. Its update time is the hub's
 // now, in central's time, so that download includes it. The refused outbox entries
 // are marked discarded, and their issues close at the next report. An aggregate edit's
 // entry is marked discarded only: the stored form left the edit out at the refusal.
 // A superseded save (central's version changed after the refusal) keeps the copy it
-// has, which is central's. It returns why some saves were not discarded ("" when all
-// were).
+// has, which is central's; so does an object the hub holds as central's, and one with a
+// later save still waiting keeps the copy that save made, and one central never had that
+// another save still holds as refused stays refused, for that one. It returns why some
+// saves were not discarded ("" when all were).
 func (w *Worker) discard(ctx context.Context, issues []*refusal.Refusal) (string, error) {
 	h := w.H
 	author := map[string]int64{} // by object: the author of its newest refusal
@@ -44,23 +47,33 @@ func (w *Worker) discard(ctx context.Context, issues []*refusal.Refusal) (string
 			author[is.Object] = is.User
 		}
 	}
+	// Central may have taken a save it gave no answer to.
+	unanswered := map[string]bool{}
+	for _, is := range issues {
+		if is.Why.Codes()[tracker.NoAnswerCode] {
+			unanswered[is.Object] = true
+		}
+	}
 	var why []string
-	var done []string
+	done := map[string]bool{}
 	byAuthor := map[int64][]*tracker.Obj{}
 	for uid, a := range author {
 		o := h.Index.Get(uid)
-		switch {
-		case o == nil:
-		case o.SyncState == store.SyncRejected:
-			byAuthor[a] = append(byAuthor[a], o)
-		case o.SyncState == store.SyncSuperseded:
-			// The hub's copy is central's version already: only the refusal closes.
-			if err := h.Store.SetSyncState(h.Store.DB(), uid, store.SyncSynced); err != nil {
-				return "", err
-			}
-			done = append(done, uid)
-			slog.Info("refused save discarded", "uid", uid, "kind", o.Kind, "superseded", true)
+		waits, err := h.Store.SaveWaits(uid)
+		if err != nil {
+			return "", err
 		}
+		other, err := h.Refusals.KeepsOther(uid, issues)
+		if err != nil {
+			return "", err
+		}
+		stays := waits || (other && h.Store.NeverOnCentral(uid))
+		if o != nil && o.SyncState == store.SyncRejected && !stays {
+			byAuthor[a] = append(byAuthor[a], o)
+			continue
+		}
+		done[uid] = true // only the refusal closes
+		slog.Info("refused save discarded", "uid", uid, "copyKept", true)
 	}
 	for _, a := range slices.Sorted(maps.Keys(byAuthor)) {
 		objs := byAuthor[a]
@@ -81,6 +94,9 @@ func (w *Worker) discard(ctx context.Context, issues []*refusal.Refusal) (string
 		for _, o := range objs {
 			if failed[o.UID] == "" && have[o.UID] == nil && !(o.Origin == store.OriginLocal && h.Store.NeverOnCentral(o.UID)) {
 				failed[o.UID] = "central does not show this record to " + name + ": deleted, or no access"
+			} else if failed[o.UID] == "" && have[o.UID] == nil && unanswered[o.UID] {
+				failed[o.UID] = "central gave this save no answer and does not show the record to " + name +
+					", but may have it: resend it first"
 			}
 			if failed[o.UID] != "" {
 				why = append(why, fmt.Sprintf("%s %s kept: %s", o.Kind, o.UID, failed[o.UID]))
@@ -93,10 +109,12 @@ func (w *Worker) discard(ctx context.Context, issues []*refusal.Refusal) (string
 			return "", err
 		}
 		for _, o := range keep {
-			done = append(done, o.UID)
+			done[o.UID] = true
 		}
 	}
-	if err := h.Refusals.Discarded(done, issues); err != nil {
+	if err := h.Refusals.Discarded(slices.DeleteFunc(slices.Clone(issues), func(is *refusal.Refusal) bool {
+		return !is.Edit() && !done[is.Object]
+	})); err != nil {
 		return "", err
 	}
 	return strings.Join(why, "; "), nil
@@ -153,24 +171,32 @@ func (w *Worker) closeMoot(ctx context.Context) error {
 		return nil
 	}
 	byAuthor := map[int64][]*tracker.Obj{}
-	seen := map[string]bool{}
+	gone := map[string]bool{}
 	for _, is := range moot { // newest first: an object goes with its newest refusal's author
-		if o := h.Index.Get(is.Object); o != nil && (o.SyncState == store.SyncRejected || o.SyncState == store.SyncSuperseded) && !seen[o.UID] {
-			seen[o.UID] = true
+		if gone[is.Object] || is.Edit() {
+			continue
+		}
+		o := h.Index.Get(is.Object)
+		if o != nil && o.SyncState == store.SyncPending {
+			continue // a later save of it waits: central's answer to that one closes both
+		}
+		gone[is.Object] = true
+		if o != nil && !o.Deleted {
 			byAuthor[is.User] = append(byAuthor[is.User], o)
 		}
 	}
-	var done []string
 	for _, a := range slices.Sorted(maps.Keys(byAuthor)) {
 		if err := w.replaceRefused(a, byAuthor[a], nil); err != nil {
 			return err
 		}
 		for _, o := range byAuthor[a] {
-			done = append(done, o.UID)
 			slog.Info("refused change closed: deleted on central", "uid", o.UID, "kind", o.Kind, "user", a)
 		}
 	}
-	if err := h.Refusals.Discarded(done, nil); err != nil {
+	// Whatever else is refused of an object that is gone goes with it.
+	if err := h.Refusals.Discarded(slices.DeleteFunc(slices.Clone(open.All), func(is *refusal.Refusal) bool {
+		return is.Edit() || !gone[is.Object]
+	})); err != nil {
 		return err
 	}
 	return w.clearResolvedIssues(ctx)

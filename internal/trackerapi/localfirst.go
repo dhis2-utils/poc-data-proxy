@@ -3,6 +3,7 @@ package trackerapi
 import (
 	"bytes"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -161,7 +162,8 @@ func (a *API) record(uid string) string {
 	return o.UID
 }
 
-// fillRefused completes a save of the user's own refused objects with the hub's copy:
+// fillRefused completes a save of the user's own refused objects with the hub's copy and
+// the refused values, which that copy may lack (refusal.ValuesOf):
 // Android Capture sends only the fields changed since its last sync, and the hub took
 // the refused version, so a fix of one field would reach central without the others,
 // and a new record would be created from that field alone (FINDINGS.md, "Fixed from
@@ -185,7 +187,12 @@ func (a *API) fillRefused(sess *core.Session, r *http.Request, body []byte) []by
 			asked = true
 		}
 		if slices.Contains(own, it.UID) {
-			it.Data, filled = tracker.Merge(a.H.Index.Full(o), it.Data), true
+			refused, err := a.H.Refusals.ValuesOf(it.UID)
+			if err != nil {
+				slog.Error("reading the refused values of a record being fixed", "uid", it.UID, "err", err)
+				continue // sent as it is, the refusal stays open
+			}
+			it.Data, filled = tracker.Merge(tracker.Merge(a.H.Index.Full(o), refused), it.Data), true
 		}
 	}
 	if !filled {

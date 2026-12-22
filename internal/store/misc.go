@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/dhis2/facility-hub/internal/hubcrypto"
 )
 
 // --- HTTP cache (spec 5.1) ---------------------------------------------------
@@ -190,23 +192,30 @@ func (s *Store) RejectObject(seq int64, uid, kind string, userID int64, errJSON 
 		if err := s.SetSyncState(tx, uid, SyncRejected); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(`INSERT INTO outbox_objects(seq, uid, kind, state) VALUES(?,?,?,?)
+ ON CONFLICT(seq, uid) DO UPDATE SET state = excluded.state`, seq, uid, kind, ObjectRefused); err != nil {
+			return err
+		}
 		return s.addIssue(tx, seq, uid, kind, userID, errJSON, at)
 	})
 }
 
 func (s *Store) addIssue(tx *sql.Tx, seq int64, uid, kind string, userID int64, errJSON []byte, at string) error {
-	// Refused again after a resend: the issue it already has stands, once.
-	var n int
-	tx.QueryRow(`SELECT count(*) FROM issues WHERE outbox_seq=? AND object_uid=?`, seq, uid).Scan(&n)
-	if n > 0 {
-		return nil
+	// Refused again after a resend: the issue it already has says why it is refused now,
+	// and is reported again (review O-13).
+	var id int64
+	err := tx.QueryRow(`UPDATE issues SET user_id=?, created_at=?, reported_central_at='' WHERE outbox_seq=? AND object_uid=? RETURNING id`,
+		userID, at, seq, uid).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		var res sql.Result
+		if res, err = tx.Exec(`INSERT INTO issues(outbox_seq, object_uid, kind, user_id, error_enc, created_at) VALUES(?,?,?,?,?,?)`,
+			seq, uid, kind, userID, []byte{}, at); err == nil {
+			id, err = res.LastInsertId()
+		}
 	}
-	res, err := tx.Exec(`INSERT INTO issues(outbox_seq, object_uid, kind, user_id, error_enc, created_at) VALUES(?,?,?,?,?,?)`,
-		seq, uid, kind, userID, []byte{}, at)
 	if err != nil {
 		return err
 	}
-	id, _ := res.LastInsertId()
 	ct, err := s.Seal(fmt.Sprintf("issue:%d", id), errJSON)
 	if err != nil {
 		return err
@@ -223,12 +232,10 @@ func (s *Store) Issues(onlyUnreported bool, limit int) ([]*Issue, error) {
 	return s.issues(q+` ORDER BY id DESC LIMIT ?`, limit)
 }
 
-// UnresolvedIssues returns the issues still open, newest first: a tracker object still
-// marked rejected (sending a fixed version clears it), or an aggregate edit whose
-// outbox entry is still refused.
+// UnresolvedIssues returns the issues still open, newest first (sqlIssueOpen).
 func (s *Store) UnresolvedIssues(limit int) ([]*Issue, error) {
 	return s.issues(`SELECT id, outbox_seq, object_uid, kind, user_id, error_enc, created_at, reported_central_at FROM issues i
- WHERE `+sqlIssueOpen+` ORDER BY id DESC LIMIT ?`, OutboxAggregate, OutboxRejected, OutboxPartial, SyncRejected, limit)
+ WHERE `+sqlIssueOpen+` ORDER BY id DESC LIMIT ?`, OutboxAggregate, OutboxRejected, OutboxPartial, ObjectRefused, limit)
 }
 
 // OpenIssuesOf returns the open issues of one author, newest first: the hub's page
@@ -236,13 +243,13 @@ func (s *Store) UnresolvedIssues(limit int) ([]*Issue, error) {
 func (s *Store) OpenIssuesOf(userID int64, limit int) ([]*Issue, error) {
 	return s.issues(`SELECT id, outbox_seq, object_uid, kind, user_id, error_enc, created_at, reported_central_at FROM issues i
  WHERE i.user_id = ? AND `+sqlIssueOpen+` ORDER BY id DESC LIMIT ?`, userID, OutboxAggregate, OutboxRejected, OutboxPartial,
-		SyncRejected, limit)
+		ObjectRefused, limit)
 }
 
 // OpenIssueObjectsOf are the objects of one author's open issues.
 func (s *Store) OpenIssueObjectsOf(userID int64) ([]string, error) {
 	rows, err := s.DB().Query(`SELECT DISTINCT object_uid FROM issues i WHERE i.user_id = ? AND `+sqlIssueOpen, userID,
-		OutboxAggregate, OutboxRejected, OutboxPartial, SyncRejected)
+		OutboxAggregate, OutboxRejected, OutboxPartial, ObjectRefused)
 	var uids []string
 	err = scanRows(rows, err, func(r *sql.Rows) error {
 		var u string
@@ -266,17 +273,18 @@ func (s *Store) RecordHasRejected(record string) bool {
 }
 
 // sqlIssueOpen is the condition that the issue aliased i is still open; its arguments
-// are OutboxAggregate, OutboxRejected, OutboxPartial, SyncRejected. A superseded object's
-// refusal is open too: it waits for a hub manager. An aggregate edit's or a note's is
-// open while its outbox entry is refused.
+// are OutboxAggregate, OutboxRejected, OutboxPartial, ObjectRefused. A tracker object's is
+// open while the save it is about holds the object as refused, whatever other saves of
+// the object did since (reviews O-04, O-06). An aggregate edit's or a note's is open
+// while its outbox entry is refused.
 const sqlIssueOpen = `((i.kind IN (?, '` + OutboxNote + `') AND EXISTS (SELECT 1 FROM outbox o WHERE o.seq = i.outbox_seq AND o.state IN (?, ?)))
- OR EXISTS (SELECT 1 FROM objects ob WHERE ob.uid = i.object_uid AND ob.sync_state IN (?, '` + SyncSuperseded + `')))`
+ OR EXISTS (SELECT 1 FROM outbox_objects oo WHERE oo.seq = i.outbox_seq AND oo.uid = i.object_uid AND oo.state = ?))`
 
 // ResolvedIssues lists the issues no longer open, and whether each was reported to
 // central: they are removed there and here, so both hold what is stuck now.
 func (s *Store) ResolvedIssues() (ids []int64, reported []bool, err error) {
 	rows, err := s.DB().Query(`SELECT id, reported_central_at <> '' FROM issues i WHERE NOT `+sqlIssueOpen,
-		OutboxAggregate, OutboxRejected, OutboxPartial, SyncRejected)
+		OutboxAggregate, OutboxRejected, OutboxPartial, ObjectRefused)
 	err = scanRows(rows, err, func(r *sql.Rows) error {
 		var id int64
 		var rep bool
@@ -306,11 +314,11 @@ func (s *Store) issues(q string, args ...any) ([]*Issue, error) {
 			&is.ReportedCentralAt); err != nil {
 			return nil, err
 		}
-		b, err := s.OpenBlob(fmt.Sprintf("issue:%d", is.ID), ct)
-		if err != nil {
+		// A damaged reason leaves an empty one: the refusal is still there to resend or
+		// discard, and does not hide the others or stop the sync (review O-15).
+		if is.Error, err = s.OpenBlob(fmt.Sprintf("issue:%d", is.ID), ct); err != nil && !errors.Is(err, hubcrypto.ErrDecrypt) {
 			return nil, err
 		}
-		is.Error = b
 		out = append(out, is)
 	}
 	return out, rows.Err()

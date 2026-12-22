@@ -123,8 +123,10 @@ func New(cfg config.Config, version string, healthFail bool, shutdown func()) (*
 			st.Close()
 		},
 		Drain: func(ctx context.Context) (int, error) {
-			err := worker.Push(ctx)
-			return st.CountOutbox(store.OutboxPending), err
+			if err := worker.Push(ctx); err != nil {
+				return 0, err
+			}
+			return st.CountOutboxErr(store.OutboxPending)
 		}}
 	worker.AfterCycle = up.Check
 	u := &ui.UI{H: h, Auth: a, Worker: worker}
@@ -268,8 +270,9 @@ func (a *App) Reset(by string, discard bool) error {
 func reset(h *core.Hub, w *hubsync.Worker, stk *stick.Stick, by string, discard bool) error {
 	if h.Revoked() {
 		// Its tokens are gone: nothing it holds can reach central any more.
-		if n := h.Store.CountOutbox(store.OutboxPending) + h.Store.CountOutbox(store.OutboxRejected) +
-			h.Store.CountOutbox(store.OutboxPartial); n > 0 && !discard {
+		if n, err := h.Store.CountOutboxErr(store.OutboxPending, store.OutboxRejected, store.OutboxPartial); err != nil && !discard {
+			return fmt.Errorf("counting the hub's unsent changes: %w", err)
+		} else if n > 0 && !discard {
 			return fmt.Errorf("this hub's tokens were revoked: its %d unsent changes cannot be sent unless its registry entry on central is set back to active; type RESET AND DISCARD to reset it", n)
 		}
 		stk.Forget()
@@ -283,7 +286,9 @@ func reset(h *core.Hub, w *hubsync.Worker, stk *stick.Stick, by string, discard 
 	if err := w.Push(ctx); err != nil {
 		return err
 	}
-	if n := h.Store.CountOutbox(store.OutboxPending); n > 0 {
+	if n, err := h.Store.CountOutboxErr(store.OutboxPending); err != nil {
+		return fmt.Errorf("counting the hub's unsent changes: %w", err)
+	} else if n > 0 {
 		return fmt.Errorf("%d outbox entries are still pending", n)
 	}
 	if err := w.ReportIssues(ctx); err != nil {
@@ -292,7 +297,9 @@ func reset(h *core.Hub, w *hubsync.Worker, stk *stick.Stick, by string, discard 
 	if is, _ := h.Refusals.Unreported(1); len(is) > 0 {
 		return errors.New("refused changes are not yet reported to central")
 	}
-	if n := h.Store.CountOutbox(store.OutboxRejected) + h.Store.CountOutbox(store.OutboxPartial); n > 0 && !discard {
+	if n, err := h.Store.CountOutboxErr(store.OutboxRejected, store.OutboxPartial); err != nil {
+		return fmt.Errorf("counting the changes central refused: %w", err)
+	} else if n > 0 && !discard {
 		return fmt.Errorf("%d changes central refused would be lost (central has them only with their values masked); type RESET AND DISCARD to reset anyway", n)
 	}
 	if rt := h.Runtime(); rt != nil {

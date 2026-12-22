@@ -262,6 +262,24 @@ CREATE INDEX agg_forms_ds ON agg_forms(data_set, fetched_at);
 	// person's newer updatedAt (FINDINGS #60). A new column with a constant default:
 	// existing rows are not rewritten; an empty value keeps the old rule.
 	`ALTER TABLE te_scopes ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';`,
+	// 10: what became of each object of a save (ObjectWaiting, ObjectRefused,
+	// ObjectDone): the push, Resend and Discard went by the state of the hub's copy,
+	// which other saves change too, and so dropped waiting saves and sent old refused
+	// values again (review O-05). And when central last gave a save no answer, and for how long
+	// it has given none while it answered other requests (review O-08). New columns with constant defaults; only
+	// the rows of refused and of waiting entries are written, which are few. In a refused
+	// one, an object with no open issue is done: accepted, or fixed since. In a waiting one
+	// sent before (resent, and waiting for its author's login), an object the hub holds as
+	// synced is done, as the release before had it: sent again, it could undo a newer change.
+	`ALTER TABLE outbox_objects ADD COLUMN state TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbox ADD COLUMN unanswered_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbox ADD COLUMN unanswered_secs INTEGER NOT NULL DEFAULT 0;
+UPDATE outbox_objects SET state = iif((seq, uid) IN (SELECT outbox_seq, object_uid FROM issues)
+  AND EXISTS (SELECT 1 FROM objects ob WHERE ob.uid = outbox_objects.uid AND ob.sync_state <> 'synced'), 'refused', 'done')
+ WHERE seq IN (SELECT seq FROM outbox WHERE kind = 'tracker' AND state IN ('rejected', 'partial'));
+UPDATE outbox_objects SET state = 'done'
+ WHERE seq IN (SELECT seq FROM outbox WHERE kind = 'tracker' AND state = 'pending' AND attempts > 0)
+  AND EXISTS (SELECT 1 FROM objects ob WHERE ob.uid = outbox_objects.uid AND ob.sync_state = 'synced');`,
 }
 
 // DataPath is the data file that belongs to the key file at path.

@@ -191,7 +191,12 @@ func (s *Store) OutboxPayload(seq int64) ([]byte, error) {
 	if err := s.DB().QueryRow(`SELECT payload_enc FROM outbox WHERE seq=?`, seq).Scan(&ct); err != nil {
 		return nil, err
 	}
-	return s.OpenBlob(fmt.Sprintf("outbox:%d", seq), ct)
+	return s.OpenOutboxPayload(seq, ct)
+}
+
+// OpenOutboxPayload opens the sealed payload of the entry seq.
+func (s *Store) OpenOutboxPayload(seq int64, sealed []byte) ([]byte, error) {
+	return s.OpenBlob(fmt.Sprintf("outbox:%d", seq), sealed)
 }
 
 // FinishOutboxIfUnchanged finishes an entry only if its payload is still the one

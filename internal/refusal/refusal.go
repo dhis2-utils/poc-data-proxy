@@ -147,7 +147,7 @@ func New(s *store.Store, ix *tracker.Index, zone func() *time.Location) *Refusal
 // Refuse records that central refused the object it from outbox entry seq, or that it
 // is blocked: the object is marked rejected and gets its issue, in one transaction. at
 // is when central refused it (its answer's Date), "" for now. Refused again after a
-// resend, it keeps the issue it has.
+// resend, it keeps the issue it has, with the new reason and time.
 func (r *Refusals) Refuse(seq int64, it *tracker.Item, user int64, why Reason, at string) error {
 	return r.s.RejectObject(seq, it.UID, it.Kind, user, why.encode(), at)
 }
@@ -160,11 +160,14 @@ func (r *Refusals) RefuseEdit(seq int64, key, kind string, user int64, why Reaso
 }
 
 // Waiting are the blocked changes that wait for the refused objects among uids, those
-// not in uids themselves: when the author saves a fixed version of a refused object,
-// what it blocked is sent again (Release). A relationship waits for either of its
-// ends, and so for the person or enrollment that holds an end.
-func (r *Refusals) Waiting(uids map[string]bool) []string {
-	var out []string
+// of objects not in uids themselves: when the author saves a fixed version of a refused
+// object, what it blocked is sent again (Resend). An older refusal of a blocked object,
+// for another reason, is not among them: its values may be older than central's (review
+// O-05). A relationship waits for either of its ends, and so for the person or
+// enrollment that holds an end.
+func (r *Refusals) Waiting(uids map[string]bool) ([]*Refusal, error) {
+	// First the objects, which costs little when nothing is refused, as mostly.
+	var blocked []string
 	for uid := range uids {
 		o := r.ix.Get(uid)
 		if o == nil || o.SyncState != store.SyncRejected {
@@ -175,43 +178,67 @@ func (r *Refusals) Waiting(uids map[string]bool) []string {
 			under = append(under, r.ix.RelationshipsOf(end.UID)...)
 		}
 		for _, k := range under {
-			if k.SyncState == store.SyncRejected && !uids[k.UID] && !slices.Contains(out, k.UID) {
-				out = append(out, k.UID)
+			if k.SyncState == store.SyncRejected && !uids[k.UID] && !slices.Contains(blocked, k.UID) {
+				blocked = append(blocked, k.UID)
 			}
 		}
 	}
-	return out
-}
-
-// Release sends again what Waiting found, as a Resend does, once the objects it
-// waited for are accepted. It returns the outbox entries requeued.
-func (r *Refusals) Release(waiting []string) (int, error) {
-	return r.s.Requeue(waiting, nil, 0)
-}
-
-// Resend sends the refused changes in fs again, as their authors or, with as other
-// than 0, as that user (a Resend from the Facility Hub app). It returns the outbox
-// entries requeued.
-func (r *Refusals) Resend(fs []*Refusal, as int64) (int, error) {
-	uids, seqs := map[string]bool{}, map[int64]bool{}
-	for _, f := range fs {
-		uids[f.Object], seqs[f.OutboxSeq] = true, true
+	if len(blocked) == 0 {
+		return nil, nil
 	}
-	return r.s.Requeue(slices.Collect(maps.Keys(uids)), slices.Collect(maps.Keys(seqs)), as)
+	set, err := r.Open()
+	if err != nil {
+		return nil, err
+	}
+	waiting := set.follow(map[int64]bool{}, slices.Collect(maps.Keys(uids)), func(string) bool { return true })
+	return slices.DeleteFunc(waiting, func(f *Refusal) bool { return !slices.Contains(blocked, f.Object) }), nil
 }
 
-// Discarded closes refused changes that were thrown away: the outbox entries holding
-// objects (their copies already replaced), and those of the aggregate edits and notes
-// among edits. A discarded entry is kept store.SentOutboxKept, then pruned.
-func (r *Refusals) Discarded(objects []string, edits []*Refusal) error {
-	var seqs []int64
-	for _, f := range edits {
-		if f.Edit() {
-			seqs = append(seqs, f.OutboxSeq)
+// Resend sends the refused changes in fs again, and nothing else of the saves that hold
+// them (a Resend from the Facility Hub app, or what Waiting found). With as other than 0, those whose author
+// cannot log in go as that user; the others stay their author's (review O-12). It
+// returns the outbox entries requeued.
+func (r *Refusals) Resend(fs []*Refusal, as int64) (int, error) {
+	var own, reassigned []store.OutboxObject
+	for _, f := range fs {
+		o := store.OutboxObject{Seq: f.OutboxSeq, UID: f.Object}
+		author, err := r.s.UserByID(f.User)
+		if err != nil {
+			return 0, err
+		}
+		if as != 0 && (author == nil || author.CannotPush()) {
+			reassigned = append(reassigned, o)
+		} else {
+			own = append(own, o)
 		}
 	}
-	_, err := r.s.DiscardOutbox(objects, seqs)
+	n, err := r.s.Requeue(own, 0)
+	if err != nil {
+		return n, err
+	}
+	m, err := r.s.Requeue(reassigned, as)
+	return n + m, err
+}
+
+// Discarded closes refused changes that were thrown away (the hub's copies of their
+// objects already replaced), and no other refusal of the same objects. An outbox entry
+// with nothing left refused is kept store.SentOutboxKept, then pruned.
+func (r *Refusals) Discarded(fs []*Refusal) error {
+	saves := make([]store.OutboxObject, len(fs))
+	for i, f := range fs {
+		saves[i] = store.OutboxObject{Seq: f.OutboxSeq, UID: f.Object}
+	}
+	_, err := r.s.DiscardOutbox(saves)
 	return err
+}
+
+// KeepsOther reports whether the object uid stays refused in a save that none of fs is
+// about, when fs are discarded.
+func (r *Refusals) KeepsOther(uid string, fs []*Refusal) (bool, error) {
+	_, refused, err := r.s.SavesOf(uid)
+	return slices.ContainsFunc(refused, func(seq int64) bool {
+		return !slices.ContainsFunc(fs, func(f *Refusal) bool { return f.Object == uid && f.OutboxSeq == seq })
+	}), err
 }
 
 // --- what blocks what ---------------------------------------------------------------
@@ -231,13 +258,14 @@ func Parents(it *tracker.Item) []string {
 }
 
 // BlockerOf is the parent of it that is refused, "" when none: one refused earlier in
-// the same entry (refusedHere), or held refused by the hub.
-func (r *Refusals) BlockerOf(it *tracker.Item, refusedHere map[string]bool) string {
+// the same entry (refusedHere), or held refused by the hub from another save. One sent
+// along in the entry (sentHere) blocks nothing: central decides on both.
+func (r *Refusals) BlockerOf(it *tracker.Item, refusedHere, sentHere map[string]bool) string {
 	for _, p := range Parents(it) {
 		if refusedHere[p] {
 			return p
 		}
-		if o := r.ix.Get(p); o != nil && o.SyncState == store.SyncRejected {
+		if o := r.ix.Get(p); o != nil && o.SyncState == store.SyncRejected && !sentHere[p] {
 			return p
 		}
 	}
@@ -246,7 +274,7 @@ func (r *Refusals) BlockerOf(it *tracker.Item, refusedHere map[string]bool) stri
 
 // WaitsFor are the changes f waits for: the one that blocked it, or for central's
 // E5000 ("cannot be created because its parent could not be"), its enrollment and
-// person, the nearer first.
+// person, the nearer first, or a relationship's refused ends.
 func (r *Refusals) WaitsFor(f *Refusal) []string {
 	if f.Why.BlockedBy != "" {
 		return []string{f.Why.BlockedBy}
@@ -259,6 +287,15 @@ func (r *Refusals) WaitsFor(f *Refusal) []string {
 		return nil
 	}
 	var out []string
+	if o.Kind == store.KindRelationship {
+		for _, side := range []string{"from", "to"} {
+			m, _ := o.Data[side].(tracker.M)
+			if end := r.ix.Get(tracker.RelRef(m).UID); end != nil && end.SyncState == store.SyncRejected {
+				out = append(out, end.UID)
+			}
+		}
+		return out
+	}
 	for _, p := range []string{o.Enrollment, o.TE} {
 		if p != "" && p != o.UID {
 			out = append(out, p)
@@ -291,18 +328,40 @@ func (r *Refusals) Open() (*OpenSet, error) {
 // With returns the open refusals pick chooses, with every change that waits for them,
 // newest first.
 func (set *OpenSet) With(pick func(*Refusal) bool) []*Refusal {
+	sel, objects := set.picked(pick)
+	return set.follow(sel, objects, func(string) bool { return true })
+}
+
+// ToDiscard is With for a Discard: what waits for an object that keeps another refusal
+// stays, since it still waits for that one.
+func (set *OpenSet) ToDiscard(pick func(*Refusal) bool) []*Refusal {
+	sel, objects := set.picked(pick)
+	return set.follow(sel, objects, func(object string) bool {
+		return !slices.ContainsFunc(set.All, func(f *Refusal) bool { return f.Object == object && !sel[f.ID] })
+	})
+}
+
+// picked are the refusals pick chooses, by issue number, and their objects.
+func (set *OpenSet) picked(pick func(*Refusal) bool) (map[int64]bool, []string) {
 	sel := map[int64]bool{}
-	var queue []string
+	var objects []string
 	for _, f := range set.All {
 		if pick(f) {
 			sel[f.ID] = true
-			queue = append(queue, f.Object)
+			objects = append(objects, f.Object)
 		}
 	}
+	return sel, objects
+}
+
+// follow adds to sel, by issue number, every change that waits for the objects in queue,
+// and for the objects of those changes, as far as through says. It returns the refusals
+// in sel, newest first.
+func (set *OpenSet) follow(sel map[int64]bool, queue []string, through func(object string) bool) []*Refusal {
 	seen := map[string]bool{}
 	for ; len(queue) > 0; queue = queue[1:] {
-		if seen[queue[0]] {
-			continue
+		if seen[queue[0]] || !through(queue[0]) {
+			continue // not through yet: another refusal of it may still be added
 		}
 		seen[queue[0]] = true
 		for _, f := range set.blocked[queue[0]] {
@@ -314,6 +373,102 @@ func (set *OpenSet) With(pick func(*Refusal) bool) []*Refusal {
 }
 
 // --- closing ------------------------------------------------------------------------
+
+// Accepted records that central accepted the object it from outbox entry seq, or from a
+// save made online (store.SavedOnline). The refusals of earlier saves of the object
+// close when this save covers their fields: the author corrected them, or a colleague
+// decided on them since. One it does not cover stays open, superseded, or a colleague's
+// save of another field would drop a correction that is not on central (review O-06).
+func (r *Refusals) Accepted(seq int64, it *tracker.Item) error {
+	known, refused, err := r.s.SavesOf(it.UID)
+	if err != nil || (!known && seq == store.SavedOnline) {
+		return err
+	}
+	var covered []int64
+	for _, old := range refused {
+		if old < seq && r.covers(it, old) {
+			covered = append(covered, old)
+		}
+	}
+	return r.s.AcceptObject(seq, it.UID, covered)
+}
+
+// ValuesOf are the fields the refused saves of the object uid hold, a later save's over
+// an earlier's: for completing the author's fix. The hub's copy may be central's instead
+// (a refusal superseded and refused again, a save restored from the USB stick). A save
+// that cannot be read is left out: nothing covers it, so it stays open.
+func (r *Refusals) ValuesOf(uid string) (tracker.M, error) {
+	_, refused, err := r.s.SavesOf(uid)
+	var values tracker.M
+	for _, seq := range refused {
+		values = tracker.Merge(values, r.sent(seq, uid))
+	}
+	return values, err
+}
+
+// sent is what the entry seq holds for the object uid, nil when it cannot be read.
+func (r *Refusals) sent(seq int64, uid string) tracker.M {
+	b, err := r.s.OutboxPayload(seq)
+	var p tracker.M
+	if err != nil || json.Unmarshal(b, &p) != nil {
+		return nil
+	}
+	items := tracker.Flatten(p)
+	if i := slices.IndexFunc(items, func(x *tracker.Item) bool { return x.UID == uid }); i >= 0 {
+		return items[i].Data
+	}
+	return nil
+}
+
+// covers reports whether the save it sets every field the entry seq holds for the same
+// object. An entry that cannot be read is not covered.
+func (r *Refusals) covers(it *tracker.Item, seq int64) bool {
+	old := r.sent(seq, it.UID)
+	return old != nil && coversFields(it.Data, old)
+}
+
+// notEntered are the fields of a payload that name the record or say when and by whom
+// it was written: no change of theirs is lost with a refusal.
+var notEntered = []string{"trackedEntity", "trackedEntityType", "enrollment", "event", "relationship", "program", "programStage",
+	"orgUnit", "programOwners", "createdAt", "createdAtClient", "createdBy", "updatedAt", "updatedAtClient", "updatedBy", "storedBy",
+	"deleted"}
+
+// coversFields reports whether save holds every field old does: each attribute, data
+// value and note by its identifier, any other field by its name, whatever the value.
+func coversFields(save, old tracker.M) bool {
+	for k, v := range old {
+		key, isList := map[string]string{"attributes": "attribute", "dataValues": "dataElement", "notes": "note"}[k]
+		switch {
+		case v == nil || slices.Contains(notEntered, k):
+		case isList:
+			has := map[string]bool{}
+			for _, x := range asList(save[k]) {
+				has[tracker.Str(x, key)] = true
+			}
+			for _, x := range asList(v) {
+				if id := tracker.Str(x, key); id == "" || !has[id] {
+					return false
+				}
+			}
+		default:
+			if _, ok := save[k]; !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func asList(v any) []tracker.M {
+	arr, _ := v.([]any)
+	var out []tracker.M
+	for _, x := range arr {
+		if m, ok := x.(tracker.M); ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
 
 // Supersedes reports whether central's version of an object the hub holds as refused
 // changed after central refused the hub's: someone fixed or changed it on central, and
@@ -348,8 +503,8 @@ type Closed struct {
 	Reported bool
 }
 
-// Closed lists the issues no longer open: the object was sent and accepted,
-// discarded or closed as moot, or the aggregate edit's or note's entry is no longer
+// Closed lists the issues no longer open: the change was sent again and accepted,
+// covered by a later save, discarded or closed as moot, or the aggregate edit's or note's entry is no longer
 // refused.
 func (r *Refusals) Closed() ([]Closed, error) {
 	ids, reported, err := r.s.ResolvedIssues()
