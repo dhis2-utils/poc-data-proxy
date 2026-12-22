@@ -22,6 +22,8 @@ The list below is what remains, from the KISS review, REVIEW-FABLE5.2 section 13
    **Answered:** web only.
 3. **An offline edit overwrites a newer value on central** without anyone being told (FINDINGS, session A). Per AGENTS.md, first find out what Android Capture does on its own, then decide whether a pilot accepts it.
 
+   **Corrected 22 December:** the next paragraphs are wrong on two points. The hub pushes what the app sent, not its whole stored record. Android sends only the values changed since its last sync: the SDK's transformers leave out synced ones (`includeSyncedValues = false`, read at `04c8557`; seen on an emulator, FINDINGS.md, "Fixed from Android"). Capture web sends every field of the form.
+
    **Not Android only.** The hub pushes the whole stored record, whichever client made the edit: every attribute of a person and every value of an event (adversarial C1). Central imports with `CREATE_AND_UPDATE` and does not check versions. Android Capture on its own does the same.
    - In SDK `3ff01d8` (14 October 2026), `NewTrackerImporterTrackedEntityPostPayloadGenerator` sends every person, enrollment and event that is not `SYNCED`.
    - It sends them with all their attribute values (`queryTrackedEntityAttributeValueToPost`) and all their data values.
@@ -38,6 +40,7 @@ The list below is what remains, from the KISS review, REVIEW-FABLE5.2 section 13
 
 37. **A code-signing certificate for Windows.** There is none, so v0.2.0 has no Windows installer attached, and a country cannot install the hub on a PC from a release: `windows/build.sh` signs with a self-signed test certificate, which SmartScreen warns about (`windows/README.md`). Who buys and holds the certificate, and through which signing service CI uses it, is open (OPERATIONS.md, "Signing releases": the key must sit in hardware or a cloud signing service, about USD 10 a month for the cheapest). With at least one Windows PC in the pilot (item 1), this comes before the kits (item 23).
 38. **The hub's page has one tier for all facility staff** (6 November; FINDINGS.md, "A slow uplink and search filters", "Open"). Anyone assigned to the facility can reset or move the hub and choose the USB stick; only set-up and take-over need the hub owners group. Whether reset and move need a stricter tier is not decided.
+51. **How facility staff resolve duplicates and double edits themselves** (22 December). A refused duplicate can be sent again, attached to the person or enrollment that exists, with the nurse's own rights (checked on 2.42 and 2.43). **Answered 22 December:** a DHIS2 app installed on central and opened through the hub, side by side, for any colleague who can open the record. First the hub sends only the values that changed. The layout is approved. The decisions and the prototype are in [design/2026-12-22-conflict-resolution.md](design/2026-12-22-conflict-resolution.md). The plan is decided: [design/2026-12-22-sync-errors-plan.md](design/2026-12-22-sync-errors-plan.md). Open: build it, starting with its step 1. Nothing is built.
 
 **Build or fix**
 

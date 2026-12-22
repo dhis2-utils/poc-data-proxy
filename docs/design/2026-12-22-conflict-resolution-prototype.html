@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Records to resolve: prototype</title>
+<meta name="claude:search" content="Clickable prototype of a screen where facility staff resolve records that DHIS2 did not accept or that were changed in two places. Three layouts to compare: side by side, step by step, and one record with marked changes. Sample cases cover a repeated ID, a double enrollment, a double delivery, two edits and duplicate people. Made-up data, nothing is sent.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- PROTOTYPE, throwaway. Question: which layout lets facility staff resolve a refused or
+     doubly edited record correctly? Three variants (#side-by-side, #step-by-step, #one-record)
+     on the same cases. State is in memory; nothing is sent. Not for production.
+     See 2026-12-22-conflict-resolution.md. -->
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap">
+<style>
+:root{color-scheme:light;--ink:#212934;--mut:#4a5768;--line:#d5dde5;--soft:#f3f5f7;--blue:#1565c0;--bar:#2c6693;--mine:#fff4d6;--mineL:#a35c00;--cen:#e3f2fd;--cenL:#0d47a1;--ok:#1b5e20;--okb:#e8f5e9;--bad:#b71c1c}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:#fff;color:var(--ink);font:16px/1.5 Roboto,system-ui,sans-serif;padding-bottom:120px;overflow-x:clip}
+button,input{font:inherit;color:inherit}button{cursor:pointer}
+:focus-visible{outline:3px solid #ffa000;outline-offset:2px}
+header{background:var(--bar);color:#fff;padding:12px 20px;display:flex;flex-wrap:wrap;gap:4px 16px;align-items:center}
+header b{font-weight:500;font-size:17px}header span{font-size:14px;margin-left:auto}
+.off{background:#fff4d6;border-bottom:1px solid #e0b75a;padding:10px 20px}
+main{max-width:1180px;margin:0 auto;padding:20px}
+h1{font-size:26px;line-height:1.2;margin:0 0 6px;font-weight:500}h2{font-size:18px;margin:24px 0 8px;font-weight:500}p{margin:0 0 12px;max-width:70ch}
+.mut{color:var(--mut);font-size:14px}
+.btn{min-height:44px;padding:8px 18px;border-radius:4px;border:1px solid #a0adba;background:#fff;font-weight:500}
+.btn.p{background:var(--blue);border-color:var(--blue);color:#fff}.btn:disabled{background:#e8edf2;border-color:#d5dde5;color:#6e7a8a;cursor:not-allowed}
+.link{border:0;background:none;color:var(--blue);text-decoration:underline;padding:10px 4px;min-height:44px}
+.tag{display:inline-block;font-size:13px;font-weight:500;padding:1px 8px;border-radius:3px;white-space:nowrap}.tag.m{background:var(--mine);color:var(--mineL)}.tag.c{background:var(--cen);color:var(--cenL)}.tag.ok{background:var(--okb);color:var(--ok)}
+.out{background:var(--soft);padding:14px 16px;border-radius:4px;margin:20px 0}.out ul{margin:6px 0 14px;padding-left:20px}.out li{margin:3px 0}
+.done{background:var(--okb);color:var(--ok);padding:14px 16px;border-radius:4px;margin:16px 0}
+input[type=text]{min-height:44px;padding:8px 10px;border:1px solid #a0adba;border-radius:4px;width:100%;max-width:320px;font-size:16px}
+/* A */
+.A{display:grid;grid-template-columns:290px minmax(0,1fr);gap:28px}
+.q button{display:block;width:100%;text-align:left;border:0;border-bottom:1px solid var(--line);background:none;padding:12px 10px;min-height:44px}
+.q button[aria-current=true]{background:var(--cen)}.q small{display:block;color:var(--mut);font-size:14px}
+.opts{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin:8px 0 18px}
+.opt{display:block;text-align:left;border:1px solid #a0adba;border-radius:4px;background:#fff;padding:12px 14px}.opt[aria-pressed=true]{border:2px solid var(--blue);background:var(--cen);padding:11px 13px}.opt b{display:block;font-weight:500}.opt span{font-size:14px;color:var(--mut)}
+table{border-collapse:collapse;width:100%}th{text-align:left;font-weight:500;font-size:14px;padding:8px 10px;border-bottom:2px solid var(--line);vertical-align:bottom}td{padding:0;border-bottom:1px solid var(--line);vertical-align:top}
+td>div{padding:10px}td label{display:flex;gap:8px;padding:10px;min-height:44px;cursor:pointer}td label:has(:checked){font-weight:500}td.m label:has(:checked){background:var(--mine)}td.c label:has(:checked){background:var(--cen)}
+input[type=radio],input[type=checkbox]{width:20px;height:20px;flex:none;margin:2px 0 0;accent-color:var(--blue)}
+tr.same td{color:var(--mut)}
+/* B */
+.B{max-width:680px;margin:0 auto}.B h1{font-size:30px;margin:18px 0 14px}.bar{height:6px;background:var(--line);border-radius:3px}.bar i{display:block;height:6px;background:var(--blue);border-radius:3px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:0 0 20px}.card{padding:14px 16px;border-radius:4px}.card.m{background:var(--mine)}.card.c{background:var(--cen)}.card b{display:block;font-size:19px;font-weight:500}.card dl{margin:8px 0 0;display:grid;grid-template-columns:auto 1fr;gap:3px 12px;font-size:15px}.card dt{color:var(--mut)}.card dd{margin:0}.card dd.x{font-weight:700}
+.big{display:grid;gap:12px}.big .opt{padding:18px;font-size:18px}.big .opt[aria-pressed=true]{padding:17px}.big .opt span{font-size:15px}
+.nav{display:flex;justify-content:space-between;margin-top:24px;gap:12px;flex-wrap:wrap}
+/* C */
+.tabs{display:flex;gap:8px;overflow-x:auto;padding-bottom:12px;margin-bottom:14px;border-bottom:1px solid var(--line)}.tabs button{flex:none;border:1px solid var(--line);border-radius:22px;background:#fff;padding:8px 16px;min-height:44px}.tabs button[aria-current=true]{background:var(--bar);color:#fff;border-color:var(--bar)}
+.C{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:32px}.sheet{border-top:4px solid var(--bar);padding-top:16px}.row{display:grid;grid-template-columns:150px minmax(0,1fr);gap:4px 16px;padding:10px 0;border-bottom:1px solid var(--line)}.row>span:first-child{color:var(--mut)}
+ins{background:var(--mine);text-decoration:none;padding:1px 5px;border-radius:3px;font-weight:500}del{color:var(--mut)}.swap{border:1px solid #a0adba;background:#fff;border-radius:4px;font-size:14px;padding:5px 10px;min-height:36px;margin-left:8px}
+.visit{display:grid;grid-template-columns:110px minmax(0,1fr);gap:16px;padding:12px 0;border-bottom:1px solid var(--line)}.visit.n{background:var(--mine);margin:0 -12px;padding:12px}
+aside .opt{width:100%;margin-bottom:8px}
+/* prototype dock */
+#dock{position:fixed;left:50%;bottom:14px;transform:translateX(-50%);background:#111;color:#fff;border-radius:28px;padding:6px 10px;display:flex;gap:6px;align-items:center;box-shadow:0 4px 18px #0006;z-index:5;max-width:calc(100vw - 16px);font-size:14px}
+#dock button{background:none;border:0;color:#fff;min-height:44px;padding:0 10px;border-radius:22px}#dock button:hover{background:#333}#dock b{min-width:128px;text-align:center;font-weight:500}#dock .t{border-left:1px solid #555;border-radius:0}
+#sends{position:fixed;right:0;bottom:78px;width:min(560px,100vw);max-height:55vh;overflow:auto;background:#111;color:#e8edf2;padding:16px;z-index:4;font:13px/1.5 ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+@media(max-width:820px){.A,.C{grid-template-columns:1fr}.q{display:flex;overflow-x:auto;border-bottom:1px solid var(--line)}.q button{flex:0 0 210px}.pair{grid-template-columns:1fr}.row{grid-template-columns:1fr}header span{margin-left:0}main{padding:16px}
+.cmp thead{display:none}.cmp tr{display:block;padding:8px 0;border-bottom:1px solid var(--line)}.cmp td{display:block;border:0}.cmp td:first-child>div{padding-bottom:0;font-weight:500}.cmp td.r{display:none}.cmp td[data-l]::before{content:attr(data-l);font-size:13px;color:var(--mut);padding:4px 10px 0;display:block}.C{display:flex;flex-direction:column;gap:12px}.C aside{display:contents}.C .out{order:3}.C .sheet{order:2}#dock{white-space:nowrap;overflow-x:auto;width:calc(100vw - 16px)}#dock>*{flex:none}#dock button{padding:0 7px}#dock b{min-width:0}#dock .t{padding:0 7px}}
+@media(prefers-reduced-motion:no-preference){.bar i{transition:width .2s}}
+.grp{margin:14px 10px 4px;font-size:13px;color:var(--mut)}.fix{max-width:560px}.fix .flag td{background:#fdecea}.fix .flag b{color:var(--bad);font-size:14px}
+@media(max-width:820px){.grp{display:none}}
+</style></head><body>
+<header><b id="app"></b><span id="who"></span></header>
+<div id="off" class="off" hidden><b>The hub is offline.</b> You can see what you entered. Comparing and sending need the connection to central.</div>
+<main id="m"></main>
+<div id="sends" hidden></div>
+<nav id="dock" aria-label="Prototype controls"><button id="prev" aria-label="Previous layout">←</button><b id="vn"></b><button id="next" aria-label="Next layout">→</button><button class="t" id="src"></button><button class="t" id="net"></button><button class="t" id="tech">What is sent</button></nav>
+<script>
+{
+const LATER={v:'later',t:'I am not sure',d:'Leave it here. Nothing is lost, and nothing is sent.'};
+const cases=[
+{id:'id',src:'hub',who:'Amina Okelo',short:'ID already used',kind:'Person and visit, Maternal care',code:'E1064',
+ why:'Central did not accept this registration: someone with the same National ID is already registered.',
+ q:'Is this the same person?',opts:[{v:'same',t:'Yes, the same person',d:'Your visit goes onto the record that exists. No second record is made.'},{v:'other',t:'No, a different person',d:'One of the two IDs is wrong. Correct yours and send it again.'},LATER],
+ L:['Amina Okelo','You, North clinic, 18 Dec 2026'],R:['Amina Okello','North health post, 3 Oct 2026'],def:'c',
+ f:[['National ID','4410-2217','4410-2217'],['First name','Amina','Amina'],['Last name','Okelo','Okello'],['Date of birth','12 Mar 1998','12 Mar 1998'],['Phone','0772 555 014','0772 555 041'],['Village','Riverside','']],
+ vm:[['18 Dec 2026','ANC visit','Weight 61 kg, haemoglobin 11.2']],vc:[['2 Nov 2026','ANC visit','Weight 59 kg, haemoglobin 11.0'],['3 Oct 2026','ANC visit','Weight 58 kg, haemoglobin 10.9']],move:1},
+{id:'enrol',src:'hub',who:'Joyce Atim',short:'Already enrolled',kind:'Enrollment and visit, Maternal care',code:'E1015',
+ why:'Central did not accept this enrollment: Joyce is already enrolled in Maternal care, since 15 Dec 2026.',
+ q:'Is it the same pregnancy?',opts:[{v:'same',t:'Yes, the same pregnancy',d:'Your visit goes onto the enrollment that exists.'},{v:'new',t:'No, a new pregnancy',d:'The old enrollment is completed first, then yours is sent.'},LATER],
+ L:['Joyce Atim','You, North clinic, 17 Dec 2026'],R:['Joyce Atim','District outreach, 15 Dec 2026'],def:'c',
+ f:[['Enrollment date','17 Dec 2026','15 Dec 2026'],['Last period','20 Jun 2026','2 Jul 2026']],
+ vm:[['17 Dec 2026','ANC visit','Weight 55 kg, haemoglobin 10.4']],vc:[]},
+{id:'once',src:'hub',who:'Ida Laker',short:'Delivery recorded twice',kind:'Delivery, Maternal care',code:'E1039',
+ why:'Central did not accept this delivery: one is already recorded, and there can be only one per enrollment.',
+ q:'Do both describe the same delivery?',opts:[{v:'same',t:'Yes, the same delivery',d:'Choose the right value where they differ. One delivery is kept.'},{v:'drop',t:'Mine is a mistake',d:'Keep the delivery on central. Yours is set aside.'},LATER],
+ L:['Ida Laker','You, North clinic, 16 Dec 2026'],R:['Ida Laker','North health post, 16 Dec 2026'],def:null,
+ f:[['Date','16 Dec 2026','16 Dec 2026'],['Birth weight','3100 g','3150 g'],['Outcome','Live birth','Live birth'],['Complications','None','']],vm:[],vc:[]},
+{id:'edit',src:'hub',who:'Sarah Akello',short:'Changed in two places',kind:'Person, Maternal care',code:'no error: DHIS2 does not check',
+ why:'You changed this record while the hub was offline. Someone changed the same field on central in the meantime.',
+ q:null,opts:[],L:['Sarah Akello','You, 17 Dec 2026, 14:40'],R:['Sarah Akello','District office, 17 Dec 2026, 10:12'],def:null,
+ f:[['Phone','0772 555 310','0701 555 882',{b:'0772 555 301'}],['Next of kin','James Akello','',{a:'m'}],['Village','Riverside','Hilltop',{a:'c'}]],vm:[],vc:[]},
+{id:'hidden',src:'hub',who:'Peter Ocen',short:'ID used by someone you cannot see',kind:'Person, no programme',code:'E1064',
+ why:'Central did not accept this registration: the National ID is already used, by a person your account cannot see.',
+ q:'Is the ID you entered right?',opts:[{v:'other',t:'No, I typed it wrong',d:'Correct it and send your record again.'},{v:'ask',t:'Yes, it is on the card',d:'Hand it to the district, who can see both records.'},LATER],
+ L:['Peter Ocen','You, North clinic, 18 Dec 2026'],R:null,def:'m',
+ f:[['National ID','5520-1183',''],['First name','Peter',''],['Last name','Ocen',''],['Date of birth','4 Jan 1980','']],vm:[],vc:[]},
+{id:'miss',src:'hub',fix:'capture',who:'Grace Apio',short:'A value is missing',code:'E1301',
+ why:'Central did not accept this visit: haemoglobin must be filled in before the visit is completed.',L:['Grace Apio','You, North clinic, 18 Dec 2026'],
+ f:[['Visit date','18 Dec 2026'],['Weight','64 kg'],['Haemoglobin','',{x:'Needed to complete the visit'}],['Status','Completed']],vm:[],vc:[]},
+{id:'val',src:'hub',fix:'capture',who:'Moses Okot',short:'A value is not accepted',code:'E1125',by:'Daniel, 17 Dec 2026',
+ why:'Central did not accept this visit: "Kit B" is no longer in the list of test kits.',L:['Moses Okot','Daniel, North clinic, 17 Dec 2026'],
+ f:[['Visit date','17 Dec 2026'],['Test kit','Kit B',{x:'Not in the list any more'}],['Result','Negative']],vm:[],vc:[]},
+{id:'acc',src:'hub',fix:'wait',who:'Ruth Adong',short:'No access to this stage',code:'E1095',
+ why:'Central did not accept this lab result: your account may no longer enter data in this programme stage.',L:['Ruth Adong','You, North clinic, 16 Dec 2026'],
+ f:[['Date','16 Dec 2026'],['Lab result','Positive']],vm:[],vc:[]},
+{id:'agg',src:'hub',fix:'wait',who:'Monthly report, Nov 2026',short:'The report is closed',code:'E2017',
+ why:'Central did not accept this value: the data set is locked for November.',L:['Monthly report','You, North clinic, 15 Dec 2026'],
+ f:[['Malaria cases, under 5','42']],vm:[],vc:[]},
+{id:'p1',src:'central',who:'Mary Nakato',short:'Two records, different programmes',kind:'Two people on central',code:'potentialDuplicates',
+ why:'Both records are on central. They have the same name and date of birth.',q:'Is this the same person?',
+ opts:[{v:'same',t:'Yes, merge them',d:'Record A is kept. Everything on record B moves to it.'},{v:'apart',t:'No, two people',d:'The pair is marked as checked and is not shown again.'},LATER],
+ L:['Mary Nakato','Record B, North clinic, 4 May 2026'],R:['Mary Nakato','Record A, North health post, 9 Jan 2026'],def:'c',
+ f:[['First name','Mary','Mary'],['Date of birth','30 Aug 1991','30 Aug 1991'],['Phone','0772 555 700','']],
+ vm:[['4 May 2026','Outreach visit','Community outreach']],vc:[['9 Jan 2026','ANC visit','Maternal care, weight 63 kg']]},
+{id:'p2',src:'central',who:'Rose Auma',short:'Two records, same programme',kind:'Two people on central',code:'potentialDuplicates',
+ why:'Both records are on central, and both are enrolled in Maternal care.',q:'Is this the same person?',
+ opts:[{v:'same',t:'Yes, merge them',d:'Record A is kept. The visits on record B must be entered again on it.'},{v:'apart',t:'No, two people',d:'The pair is marked as checked and is not shown again.'},LATER],
+ L:['Rose Auma','Record B, North clinic, 6 Jun 2026'],R:['Rose Auma','Record A, North health post, 2 Mar 2026'],def:'c',
+ f:[['First name','Rose','Rose'],['Last name','Auma','Aumah'],['Date of birth','11 Nov 1995','11 Nov 1995']],
+ vm:[['6 Jun 2026','ANC visit','Maternal care, weight 66 kg'],['1 May 2026','ANC visit','Maternal care, weight 64 kg']],vc:[['2 Mar 2026','ANC visit','Maternal care, weight 62 kg']]}
+];
+const V=[['side-by-side','Side by side'],['step-by-step','Step by step'],['one-record','One record']];
+const st=Object.fromEntries(cases.map(c=>[c.id,{ch:c.q?null:'same',pk:{},id:'',mv:false,step:0,done:''}]));
+let v=0,src='hub',online=true,cur='id',tech=false;
+const $=i=>document.getElementById(i),esc=s=>String(s).replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);
+const list=()=>cases.filter(c=>c.src===src&&(!c.fix||v===0)),C=()=>cases.find(c=>c.id===cur),S=()=>st[cur];
+const lab=c=>c.src==='hub'?['Yours, on this hub','On central']:['Record B','Record A, kept'];
+const diff=c=>c.f.map((x,i)=>({k:x[0],m:x[1],c:x[2],...(x[3]||{}),i})).filter(x=>x.m!==x.c&&!x.a);
+const pick=(c,x)=>st[c.id].pk[x.i]||(x.m&&!x.c?'m':!x.m?'c':c.def);
+const low=t=>t.startsWith('ID')?t:t[0].toLowerCase()+t.slice(1);
+const idv=c=>c.f.find(x=>x[0]==='National ID');
+
+function outcome(c){if(c.fix)return{L:[],T:c.fix==='capture'?['Nothing from this app. It opens the record in Capture at the hub\'s address.','Capture saves as usual. The hub closes the refusal when central accepts the save.','','Built today for the author. A colleague gets central\'s version while online: to be changed.']:['Nothing. A hub manager resends it in the Facility Hub app once central is put right (built today).']};const s=st[c.id],ds=diff(c),open=ds.filter(x=>!pick(c,x)),mine=ds.filter(x=>pick(c,x)==='m');
+ const L=[],T=[];let btn='',need='';
+ if(!s.ch)return{need:'Answer the question first.',L,T:['Nothing yet.']};
+ if(s.ch==='later')return{btn:'Leave for later',L:['It stays in this list, with everything you entered.'],T:['Nothing is sent.']};
+ if(open.length)need='Choose a value for: '+open.map(x=>x.k).join(', ')+'.';
+ const attrs=mine.map(x=>x.k).join(', ');
+ if(c.id==='id'&&s.ch==='same'){L.push(`Your visit of 18 Dec is added to ${c.R[0]}'s Maternal care.`,mine.length?`${attrs}: changed to what you entered.`:'Her details stay as they are on central.','The record you made is removed from this hub.');if(s.mv)L.push('North clinic takes over her Maternal care. North health post is no longer in charge of it.');else L.push('North health post stays in charge, so she is not in your offline lists.');btn='Add my visit to her record';
+  T.push('POST /api/tracker   as the signed-in user',`  trackedEntities: [{ existing person, attributes: [${attrs||'none'}] }]`,'  events: [{ your visit, enrollment: the existing one }]');if(s.mv)T.push('PUT /api/tracker/ownership/transfer   to North clinic');T.push('Hub: the refused person and enrollment become tombstones, the issue closes.','','Checked on 2.42 and 2.43 as a facility nurse, for an open programme.')}
+ else if(s.ch==='other'){const bad=!s.id.trim()||s.id.trim()===idv(c)[1];if(bad)need='Enter the corrected National ID.';L.push(`${c.L[0]} is sent as a new person with National ID ${esc(s.id.trim())||'…'}.`);if(c.vm.length)L.push('The enrollment and the visit go with it.');btn='Send with the corrected ID';T.push('POST /api/tracker   as the signed-in user','  the same person, enrollment and visit, same UIDs, new National ID','Hub: the issue closes when central accepts it (built today).')}
+ else if(c.id==='enrol'&&s.ch==='same'){L.push('Your visit of 17 Dec is added to the enrollment of 15 Dec.',mine.length?`${attrs}: changed to what you entered.`:'The enrollment keeps its dates.','The enrollment you made is removed from this hub.');btn='Add my visit to the enrollment';T.push('POST /api/tracker   as the signed-in user','  events: [{ your visit, enrollment: the existing one }]');if(mine.length)T.push(`  enrollments: [{ the existing one, ${attrs} }]`);T.push('Hub: the refused enrollment becomes a tombstone.')}
+ else if(s.ch==='new'){L.push('The enrollment of 15 Dec is completed.','Your enrollment of 17 Dec and its visit are sent.');btn='Complete the old one and send mine';T.push('POST /api/tracker   enrollments: [{ existing, status: COMPLETED }]','POST /api/tracker   your enrollment and visit','','Not possible where the programme allows one enrollment only (E1016).')}
+ else if(c.id==='once'&&s.ch==='same'){L.push('One delivery is kept on central.',mine.length?`${attrs}: set to what you entered.`:'Its values stay as they are.');btn='Save one delivery';T.push('POST /api/tracker',`  events: [{ the event on central, dataValues: [${attrs||'none'}] }]`,'Hub: your refused event becomes a tombstone.')}
+ else if(s.ch==='drop'){L.push('The delivery on central stays. Yours is removed from this hub.');btn='Remove my delivery';T.push('Nothing is sent.','Hub: discard, by the author. Only hub managers can do this today.')}
+ else if(c.id==='edit'){L.push('Next of kin: yours is added. Only you changed it.','Village: central\'s is kept. Only central changed it.');if(!open.length)L.push(mine.length?'Phone: changed to yours.':'Phone: central\'s is kept.');btn='Save my choices';T.push('POST /api/tracker',`  trackedEntities: [{ person, attributes: [${['Next of kin',...mine.map(x=>x.k)].join(', ')}] }]`,'','Only changed fields are sent. Central keeps the values that are left out (checked on 2.42 and 2.43).')}
+ else if(s.ch==='ask'){L.push('The district sees that this record needs them. No patient details leave the hub.','It stays in this list until they answer.');btn='Hand to the district';T.push('Hub: a flag on the issue in facility-hub-issues. Values stay masked.')}
+ else if(s.ch==='apart'){L.push('The pair is marked as checked.');btn='Mark as two people';T.push('PUT /api/potentialDuplicates/<id>?status=INVALID')}
+ else if(c.id==='p1'){L.push('The outreach visit and its enrollment move to record A, with their author.','Phone: record B\'s is added.','Record B is deleted. This cannot be undone.');btn='Merge into record A';T.push('POST /api/potentialDuplicates','POST /api/potentialDuplicates/<id>/merge?mergeStrategy=MANUAL','  { trackedEntityAttributes: [Phone], enrollments: [outreach] }','','Needs F_TRACKED_ENTITY_MERGE and capture access to both facilities.')}
+ else if(c.id==='p2'){L.push('DHIS2 cannot move the visits, because both records are in Maternal care.','The 2 visits on record B are entered again on record A, under your name. The original author is lost.','Record B is deleted. This cannot be undone.');btn='Copy visits and delete record B';T.push('merge answers 409: "A similar enrollment already exists on original."','Merging without naming that enrollment answers 200 and DELETES its visits.','','So the tool must do it itself:','POST /api/tracker   events: [2 new events, enrollment: record A\'s]','read back and compare','merge or delete record B','','This copy is a proposal. The two merge answers above are tested; the copy is not.')}
+ return{btn,need,L,T}}
+
+const outBox=c=>{const o=outcome(c),s=st[c.id];return `<div class="out"><b>What happens</b>${o.L.length?`<ul>${o.L.map(x=>`<li>${x}</li>`).join('')}</ul>`:'<br>'}${o.need?`<p class="mut">${o.need}</p>`:''}<button class="btn p" data-do="send" ${o.need||(!online&&s.ch!=='later')?'disabled':''}>${o.btn||'Send'}</button></div>`};
+const doneBox=c=>`<div class="done"><b>${st[c.id].done}</b></div><button class="btn" data-do="nextcase">Next record</button> <button class="link" data-do="reset">Start this one again (prototype)</button>`;
+const opt=(o,s)=>`<button class="opt" data-ch="${o.v}" aria-pressed="${s.ch===o.v}"><b>${o.t}</b><span>${o.d}</span></button>`;
+const idBox=c=>`<p><label for="nid"><b>Correct National ID</b></label><br><input type="text" id="nid" value="${esc(S().id)}" placeholder="${idv(c)[1]}" autocomplete="off"></p>`;
+const mvBox=()=>`<p><label style="display:flex;gap:10px"><input type="checkbox" id="mv" ${S().mv?'checked':''}><span>North clinic takes over her Maternal care<br><span class="mut">Tick this if she will come here from now on. Then you also see her offline.</span></span></label></p>`;
+const offBox=c=>`<h2>What you entered</h2><table><tbody>${c.f.map(x=>`<tr><td><div>${x[0]}</div></td><td><div>${x[1]||'empty'}</div></td></tr>`).join('')}${c.vm.map(x=>`<tr><td><div>${x[1]}</div></td><td><div>${x[0]}: ${x[2]}</div></td></tr>`).join('')}</tbody></table>`;
+
+const fixBox=c=>`<table class="fix"><tbody>${c.f.map(x=>`<tr class="${x[2]?'flag':''}"><td><div>${x[0]}</div></td><td><div>${x[1]||'<span class="mut">empty</span>'}${x[2]?`<br><b>${x[2].x}</b>`:''}</div></td></tr>`).join('')}</tbody></table><div class="out"><b>What to do</b>${c.fix==='capture'?`<p>Open the record in Capture, correct the marked field and save. It then leaves this list.</p><button class="btn p" data-do="send">Correct in Capture</button>`:`<p>You cannot solve this one. Your entry is kept. The district sees that it waits, and sends it again when the problem is solved.</p>`}</div>`;
+function A(){const c=C(),s=S(),l=lab(c);
+ const q=`<div class="q">${list().map((x,i,a)=>(src==='hub'&&(!i||(x.fix==='wait')!==(a[i-1].fix==='wait'))?`<p class="grp">${x.fix==='wait'?'Waits for someone else':'You can resolve'}</p>`:'')+`<button data-c="${x.id}" aria-current="${x.id===cur}">${x.who} ${st[x.id].done?'<span class="tag ok">Done</span>':''}<small>${x.short}</small></button>`).join('')}</div>`;
+ const same=s.ch==='same';
+ const rows=c.f.map((x,i)=>{const e=x[3]||{},d=x[1]!==x[2]&&!e.a,p=pick(c,{i,m:x[1],c:x[2]});const cell=(w,t)=>c.R===null&&w==='c'?'<div class="mut">Not visible</div>':d&&same?`<label><input type="radio" name="f${i}" data-p="${i}" value="${w}" ${p===w?'checked':''}>${t||'<span class="mut">empty</span>'}</label>`:`<div>${t||'<span class="mut">empty</span>'}</div>`;
+  const r=!same?'':e.a?`${e.a==='m'?x[1]:x[2]} <span class="mut">only one side changed</span>`:!d?x[2]:p?(p==='m'?x[1]:x[2]):'<span style="color:var(--bad)">Choose</span>';
+  return `<tr class="${d?'':'same'}"><td><div>${x[0]}${e.b?`<br><span class="mut">Before: ${e.b}</span>`:''}</div></td><td class="m" data-l="${l[0]}">${cell('m',x[1])}</td><td class="c" data-l="${l[1]}">${cell('c',x[2])}</td>${same?`<td class="r"><div>${r}</div></td>`:''}</tr>`}).join('');
+ const vis=[...c.vm.map(x=>[...x,'m']),...c.vc.map(x=>[...x,'c'])];
+ return `<div class="A">${q}<section><h1>${c.who}: ${low(c.short)}</h1><p>${c.why}</p>${s.done?doneBox(c):c.fix?`<h2>What ${c.by?'was':'you'} entered</h2><p class="mut">${c.L[1]}</p>${fixBox(c)}`:!online?offBox(c):`
+ ${c.q?`<h2>${c.q}</h2><div class="opts">${c.opts.map(o=>opt(o,s)).join('')}</div>`:''}${s.ch==='other'?idBox(c):''}
+ <table class="cmp"><thead><tr><th></th><th><span class="tag m">${l[0]}</span><br>${c.L[1]}</th><th><span class="tag c">${l[1]}</span><br>${c.R?c.R[1]:'Not visible to you'}</th>${same?'<th>Will be saved</th>':''}</tr></thead><tbody>${rows}</tbody></table>
+ ${vis.length?`<h2>Visits</h2><table><tbody>${vis.sort((a,b)=>new Date(b[0])-new Date(a[0])).map(x=>`<tr><td><div>${x[0]}</div></td><td><div>${x[1]}. ${x[2]}</div></td><td><div><span class="tag ${x[3]}">${x[3]==='m'?l[0]:l[1]}</span></div></td></tr>`).join('')}</tbody></table>`:''}
+ ${same&&c.move?mvBox():''}${outBox(c)}`}</section></div>`}
+
+function steps(c){const s=st[c.id],a=[];if(c.q)a.push(['q']);if(s.ch==='other')a.push(['id']);if(s.ch==='same')diff(c).filter(x=>x.m&&x.c).forEach(x=>a.push(['f',x]));if(s.ch==='same'&&c.move)a.push(['mv']);a.push(['end']);return a}
+function B(){const c=C(),s=S(),l=lab(c),a=steps(c);s.step=Math.min(s.step,a.length-1);const[k,x]=a[s.step];const pos=list().indexOf(c)+1;
+ const card=(w)=>{const R=w==='c';if(R&&!c.R)return `<div class="card c"><span class="mut">${l[1]}</span><b>You cannot see this person</b><p class="mut" style="margin-top:8px">Your account has no access to the record that uses this ID.</p></div>`;const h=R?c.R:c.L,vs=R?c.vc:c.vm;return `<div class="card ${w}"><span class="mut">${l[R?1:0]}</span><b>${h[0]}</b><span class="mut">${h[1]}</span><dl>${c.f.map(f=>`<dt>${f[0]}</dt><dd class="${f[1]!==f[2]?'x':''}">${f[R?2:1]||'empty'}</dd>`).join('')}${vs.map(z=>`<dt>${z[0]}</dt><dd>${z[1]}. ${z[2]}</dd>`).join('')}</dl></div>`};
+ let b='',ok=true;
+ if(s.done)b=`<h1>${c.who}</h1>${doneBox(c)}`;
+ else if(!online)b=`<h1>${c.who}: ${low(c.short)}</h1><p>${c.why}</p>${offBox(c)}`;
+ else{if(k==='q'){b=`<p style="margin-top:16px">${c.why}</p><h1>${c.q}</h1><div class="pair">${card('m')}${card('c')}</div><div class="big">${c.opts.map(o=>opt(o,s)).join('')}</div>`;ok=!!s.ch}
+ if(k==='id'){b=`<h1>What is the right National ID?</h1><p>You entered ${idv(c)[1]}. Check the card.</p>${idBox(c)}`;ok=s.id.trim()&&s.id.trim()!==idv(c)[1]}
+ if(k==='f'){const p=pick(c,x);b=`<h1>${x.k}: which is right?</h1>${x.b?`<p>Before both changes it was ${x.b}.</p>`:''}<div class="big">${[['m',x.m,l[0]+'. '+c.L[1]],['c',x.c,l[1]+'. '+c.R[1]]].map(o=>`<button class="opt" data-pk="${x.i}" data-w="${o[0]}" aria-pressed="${p===o[0]}"><b>${o[1]}</b><span>${o[2]}</span></button>`).join('')}</div>`;ok=!!p}
+ if(k==='mv')b=`<h1>Where will she be seen from now on?</h1><div class="big">${[[0,'North health post, as before','You will not have her in your offline lists.'],[1,'Here, at North clinic','North clinic takes over her Maternal care. You see her offline too.']].map(o=>`<button class="opt" data-mv="${o[0]}" aria-pressed="${+s.mv===o[0]}"><b>${o[1]}</b><span>${o[2]}</span></button>`).join('')}</div>`;
+ if(k==='end')b=`<h1>Check, then send</h1>${outBox(c)}`;
+ b+=`<div class="nav">${s.step?'<button class="btn" data-do="back">Back</button>':'<span></span>'}${k==='end'?'':`<button class="btn p" data-do="fwd" ${ok?'':'disabled'}>Continue</button>`}</div>`}
+ return `<div class="B"><div class="nav" style="margin:0 0 10px;align-items:center"><span class="mut">Record ${pos} of ${list().length}: ${c.who}</span><button class="link" data-do="nextcase">Skip to the next record</button></div><div class="bar" role="presentation"><i style="width:${s.done?100:(s.step+1)/a.length*100}%"></i></div>${b}</div>`}
+
+function D(){const c=C(),s=S(),l=lab(c),same=s.ch==='same';
+ const t=`<div class="tabs">${list().map(x=>`<button data-c="${x.id}" aria-current="${x.id===cur}">${x.who}${st[x.id].done?' ✓':''}</button>`).join('')}</div>`;
+ if(s.done||!online)return t+`<h1>${c.who}</h1><p>${c.why}</p>`+(s.done?doneBox(c):offBox(c));
+ const base=same||!s.ch&&c.R||['drop','apart','later','new'].includes(s.ch)&&c.R;
+ const rows=c.f.map((x,i)=>{const e=x[3]||{},d=x[1]!==x[2]&&!e.a;let h;
+  if(!base)h=x[0]==='National ID'?`<input type="text" id="nid" value="${esc(s.id)}" placeholder="${x[1]}" aria-label="Correct National ID" ${s.ch==='other'?'':'disabled'}>`:x[1];
+  else if(e.a)h=e.a==='m'?`<ins>${x[1]}</ins> <span class="mut">added by you</span>`:`${x[2]} <span class="mut">changed on central</span>`;
+  else if(!d)h=x[2];else{const p=pick(c,{i,m:x[1],c:x[2]});
+   h=!same?`${x[2]||'<span class="mut">empty</span>'} <span class="mut">${l[0]}: ${x[1]}</span>`:p==='m'?`${x[2]?`<del>${x[2]}</del> `:''}<ins>${x[1]}</ins><button class="swap" data-pk="${i}" data-w="c">Undo</button>`:p==='c'?`${x[2]||'<span class="mut">empty</span>'}<button class="swap" data-pk="${i}" data-w="m">Use ${x[1]}</button>`:`<button class="swap" style="margin:0" data-pk="${i}" data-w="m">${x[1]}, yours</button><button class="swap" data-pk="${i}" data-w="c">${x[2]}, on central</button>`}
+  return `<div class="row"><span>${x[0]}</span><span>${h}</span></div>`}).join('');
+ const vs=(base?[...c.vm.map(x=>[...x,1]),...c.vc]:c.vm.map(x=>[...x,1])).sort((a,b)=>new Date(b[0])-new Date(a[0]));
+ return t+`<div class="C"><section class="sheet"><p class="mut" style="margin:0">${base?(same?'The record as it will be on central':'The record on central'):'Your record'}</p><h1>${base?c.R[0]:c.L[0]}</h1><p class="mut">${base?c.R[1]:c.L[1]}</p>${rows}
+ ${vs.length?`<h2>Visits</h2>${vs.map(x=>`<div class="visit ${x[3]?'n':''}"><span>${x[0]}</span><span>${x[1]}. ${x[2]}${x[3]?`<br><span class="tag m">${c.src==='hub'?'Yours, not on central yet':'From record B'}</span>`:''}</span></div>`).join('')}`:''}${same&&c.move?`<div style="margin-top:18px">${mvBox()}</div>`:''}</section>
+ <aside><div><p>${c.why}</p>${c.q?`<h2 style="margin-top:0">${c.q}</h2>${c.opts.map(o=>opt(o,s)).join('')}`:''}</div>${outBox(c)}</aside></div>`}
+
+function render(f){const l=list();const n=l.filter(c=>!st[c.id].done&&c.fix!=='wait').length;$('app').textContent=src==='hub'?'Sync errors':'Duplicate records on central';$('who').textContent=src==='hub'?`Signed in as Grace, North clinic. ${n} to resolve`:'Signed in as a data manager for the district';
+ if(!l.includes(C())){cur=l[0].id}$('off').hidden=online||!!C().fix;$('m').innerHTML=[A,B,D][v]();$('vn').textContent=V[v][1];$('src').textContent=src==='hub'?'Show: central duplicates':'Show: hub cases';$('net').textContent=online?'Go offline':'Go online';$('net').hidden=src!=='hub';
+ $('sends').hidden=!tech;$('sends').textContent=`${C().code}\n\n${outcome(C()).T.join('\n')}`;
+ const qc=document.querySelector('.q [aria-current=true]');if(qc)qc.parentNode.scrollLeft=qc.offsetLeft-qc.parentNode.offsetLeft-16;
+ if(f){const e=$(f);if(e){e.focus();if(e.setSelectionRange)e.setSelectionRange(e.value.length,e.value.length)}}}
+const go=i=>{v=(i+V.length)%V.length;history.replaceState(null,'','#'+V[v][0]);render()};
+$('prev').onclick=()=>go(v-1);$('next').onclick=()=>go(v+1);
+$('src').onclick=()=>{src=src==='hub'?'central':'hub';online=true;cur=list()[0].id;render()};
+$('net').onclick=()=>{online=!online;render()};$('tech').onclick=()=>{tech=!tech;render()};
+addEventListener('keydown',e=>{if(e.target.matches('input'))return;if(e.key==='ArrowLeft')go(v-1);if(e.key==='ArrowRight')go(v+1)});
+$('m').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const s=S(),d=b.dataset;
+ if(d.c)cur=d.c;else if(d.ch)s.ch=d.ch;else if(d.pk)s.pk[d.pk]=d.w;else if(d.mv)s.mv=d.mv==='1';
+ else if(d.do==='send'){const c=C();s.done=s.ch==='later'?'':s.ch==='ask'?'Handed to the district.':s.ch==='drop'?'Your delivery is removed from this hub.':c.fix?'Corrected in Capture. (Prototype: Capture was not opened.)':'Central accepted it. (Prototype: nothing was sent.)';if(s.ch==='later'){const l=list();cur=l[(l.indexOf(c)+1)%l.length].id}}
+ else if(d.do==='nextcase'){const l=list();cur=l[(l.indexOf(C())+1)%l.length].id}
+ else if(d.do==='reset')Object.assign(s,{ch:C().q?null:'same',pk:{},id:'',mv:false,step:0,done:''});
+ else if(d.do==='fwd')s.step++;else if(d.do==='back')s.step--;
+ render();if(d.do||d.c)scrollTo(0,0)});
+$('m').addEventListener('change',e=>{const t=e.target;if(t.dataset.p)S().pk[t.dataset.p]=t.value;if(t.id==='mv')S().mv=t.checked;if(t.id!=='nid')render()});
+$('m').addEventListener('input',e=>{if(e.target.id==='nid'){S().id=e.target.value;render('nid')}});
+const h=()=>{const i=V.findIndex(x=>'#'+x[0]===location.hash);if(i>=0)v=i;render()};addEventListener('hashchange',h);h();
+}
+</script></body></html>
