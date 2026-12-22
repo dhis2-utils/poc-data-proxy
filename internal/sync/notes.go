@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"time"
 
 	"github.com/dhis2/facility-hub/internal/core"
 	"github.com/dhis2/facility-hub/internal/refusal"
@@ -55,28 +54,19 @@ func (w *Worker) pushNote(ctx context.Context, e *store.OutboxEntry) (pushResult
 		return pushResult{stop: true}, err
 	}
 	w.pushAnswered = true
-	rb, _ := io.ReadAll(resp.Body)
+	rb, rerr := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if res, wait := w.noAnswerYet(e, resp.StatusCode, rb, rerr); wait {
+		return res, nil
+	}
 	var msg struct {
 		Message   string `json:"message"`
 		ErrorCode string `json:"errorCode"`
 	}
 	json.Unmarshal(rb, &msg)
-	switch {
-	case resp.StatusCode/100 == 2, resp.StatusCode == http.StatusBadRequest && msg.ErrorCode == "E1003":
+	if (resp.StatusCode/100 == 2 && ofDHIS2(resp.StatusCode, rb)) ||
+		(resp.StatusCode == http.StatusBadRequest && msg.ErrorCode == "E1003") {
 		return pushResult{}, h.Store.FinishOutbox(e.Seq, store.OutboxSynced, "")
-	case resp.StatusCode == http.StatusUnauthorized:
-		h.Store.SetNeedsLogin(e.UserID, true)
-		h.Store.NoteAttempt(e.Seq, "401 from central: needs online login")
-		return pushResult{userBlocked: true}, nil
-	case resp.StatusCode == http.StatusInternalServerError:
-		if time.Since(h.Store.FailingSince(e.Seq)) < failingRefusedAfter {
-			h.Store.NoteAttempt(e.Seq, "central returned 500")
-			return pushResult{}, nil
-		}
-	case resp.StatusCode >= 500 || onTheWay(resp.StatusCode):
-		h.Store.NoteAttempt(e.Seq, fmt.Sprintf("central returned %d", resp.StatusCode))
-		return pushResult{stop: true}, nil
 	}
 	if msg.Message == "" {
 		msg.Message = fmt.Sprintf("central returned %d", resp.StatusCode)

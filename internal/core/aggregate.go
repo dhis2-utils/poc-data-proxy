@@ -102,8 +102,14 @@ func (h *Hub) RefreshAggAccess(ctx context.Context, userID int64, auth central.A
 	if err != nil {
 		return err
 	}
-	b, _ := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if err != nil {
+		// Cut off: keep the last answer (review O-10). Not ErrNetwork, which would end
+		// the sync cycle every time for one user's long answer on a slow link.
+		h.Central.Failed(ctx, err)
+		return fmt.Errorf("dataEntry/metadata: central's answer was cut off: %w", err)
+	}
 	a := &aggregate.Access{}
 	switch resp.StatusCode {
 	case http.StatusNotModified:

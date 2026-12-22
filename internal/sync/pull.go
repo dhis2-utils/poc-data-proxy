@@ -634,8 +634,15 @@ func (w *Worker) getPage(ctx context.Context, api compat.API, auth central.Auth,
 	if err != nil {
 		return nil, false, err
 	}
-	b, _ := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if err != nil {
+		// Cut off: no answer (review O-10). Not ErrNetwork, which ends the cycle: one
+		// programme whose page never comes whole would stop the others and the
+		// heartbeat. If the link is down, the next request says so.
+		w.H.Central.Failed(ctx, err)
+		return nil, false, fmt.Errorf("central's answer was cut off: %w", err)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, false, &central.HTTPError{Status: resp.StatusCode, Body: b}
 	}

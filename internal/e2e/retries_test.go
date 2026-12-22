@@ -5,6 +5,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/dhis2/facility-hub/internal/hubaccount"
 )
 
 // refusedGroups is the heartbeat's refusals by kind, programme and error code ("refused").
@@ -170,4 +172,42 @@ func retrySince(e *env, id string, since time.Time) {
 	}
 	e.central.DataStore["facility-hub-admin"]["retries"] = b
 	e.central.SetPublicAccess("facility-hub-admin", "retries", "r-------")
+}
+
+// A Resend signed on a computer whose clock is a year ahead is not taken, and does not
+// block the next manager's (review O-31).
+func TestRetryDatedAheadBlocksNoLaterOne(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	h := e.app.Hub
+	a := e.web("nurse_a")
+	a.login()
+	e.offline()
+	e.central.Seed("CentralTe76", "CentralEn76", "Other", "NAT-7676", nil)
+	a.json("POST", postSync, newPatient("FutTe000076", "FutEn000076", "Fut", "NAT-7676", nil), 200)
+	e.online()
+	e.sync()
+	groups := refusedGroups(e)
+	i := slices.IndexFunc(groups, func(g map[string]any) bool { return g["code"] == "E1064" })
+	if i < 0 {
+		t.Fatalf("no refused duplicate reported: %v", groups)
+	}
+	putRetries(e, true, groupRetry(e, "r-other", map[string]any{"kind": "event", "program": "x", "code": "E9999"}))
+	const kind = "facility-hub-admin/retries"
+	ahead, err := hubaccount.Sign(map[string][]byte{h.HubID(): h.Runtime().MoveKey}, kind,
+		e.central.DataStore["facility-hub-admin"]["retries"], time.Now().AddDate(1, 0, 0).UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.central.DataStore["facility-hub-admin"]["retries"] = ahead
+	e.sync()
+	if !slices.Contains(h.Unsigned(), kind) {
+		t.Errorf("the entry dated a year ahead is not listed as ignored: %v", h.Unsigned())
+	}
+	e.central.Seed("CentralTe76", "CentralEn76", "Other", "NAT-0000", nil) // the duplicate is fixed
+	retry(e, "r-now", groups[i])
+	e.sync()
+	if e.central.Object("FutTe000076") == nil {
+		t.Error("a Resend dated right is ignored after one dated a year ahead")
+	}
 }

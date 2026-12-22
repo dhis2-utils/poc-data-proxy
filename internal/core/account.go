@@ -118,13 +118,13 @@ func (h *Hub) refreshAccount(ctx context.Context) {
 	}
 }
 
+// errNotFit: the account handed over is not one the hub may use; it asks again.
+var errNotFit = errors.New("the account handed over is not fit for this hub")
+
 // adoptAccount swaps the hub's token for one of its own account, after checking the
 // account is the hub's: named for it, assigned to its facility only (capture, data
 // view and search), with no authorities, and able to do the housekeeping. The old
 // token is deleted, and the credentials are replaced and leave the registry.
-// errNotFit: the account handed over is not one the hub may use; it asks again.
-var errNotFit = errors.New("the account handed over is not fit for this hub")
-
 func (h *Hub) adoptAccount(ctx context.Context, creds hubaccount.Credentials) error {
 	h.tokenMu.Lock()
 	if h.Runtime().TokenOwner() == h.HubID() { // taken up meanwhile
