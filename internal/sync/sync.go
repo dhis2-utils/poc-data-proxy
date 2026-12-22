@@ -31,7 +31,10 @@ type Worker struct {
 	pushMu stdsync.Mutex // one push at a time: Cycle, the upgrade drain and reset all push
 	// pushAnswered: central answered a push in the current Push (under pushMu).
 	pushAnswered bool
-	skipped      atomic.Pointer[string] // why the last cycle was skipped; nil after one ran
+	// answersOthers: central answered a request besides the saves it fails on, in the
+	// current Push (failsOn; under pushMu).
+	answersOthers bool
+	skipped       atomic.Pointer[string] // why the last cycle was skipped; nil after one ran
 	// OverwriteSample: one outbox entry in this many is checked for overwrites
 	// (overwrites.go); 0 for OverwriteSample.
 	OverwriteSample int
@@ -174,6 +177,14 @@ func (w *Worker) Cycle(ctx context.Context) error {
 func (w *Worker) cycle(ctx context.Context) (err error) {
 	h := w.H
 	var errs []error
+	// The heartbeat goes whatever stops the steps below, as long as central answers:
+	// managers took a hub whose push or pull kept failing for one switched off (review
+	// O-08). A revoked hub has no token to send it with.
+	defer func() {
+		if !h.Revoked() && (!central.IsNetwork(err) || h.Online() && h.Monitor.Probe(ctx, h.Central.BaseURL())) {
+			w.heartbeat(ctx)
+		}
+	}()
 	_, err = h.RefreshServerVersion(ctx, h.HubAuth())
 	if central.Status(err) == http.StatusUnauthorized {
 		// The hub's token is refused (deleted on central): a new one now, with the hub's
@@ -197,21 +208,12 @@ func (w *Worker) cycle(ctx context.Context) (err error) {
 	}
 	if h.API() == nil {
 		// Unsupported central version: pass-through only (spec 12a).
-		w.heartbeat(ctx)
 		return fmt.Errorf("hub needs upgrade: central runs %s", h.ServerVersion())
 	}
 	if w.checkRegistry(ctx); h.Revoked() {
 		h.DropTokens(ctx)
 		return nil
 	}
-	// The heartbeat goes whatever stops the steps below, as long as central answers:
-	// managers took a hub whose push or pull kept failing for one switched off (review
-	// O-08).
-	defer func() {
-		if !central.IsNetwork(err) || (h.Online() && h.Monitor.Probe(ctx, h.Central.BaseURL())) {
-			w.heartbeat(ctx)
-		}
-	}()
 	// The push first: what staff saved offline goes before the hub's own housekeeping,
 	// which on a link that keeps dropping may never finish (docs/ADVERSARIAL-TESTING.md,
 	// D11). Central decides on each save whatever the hub knows of access.

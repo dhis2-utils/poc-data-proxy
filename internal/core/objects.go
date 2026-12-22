@@ -11,6 +11,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/dhis2/facility-hub/internal/refusal"
 	"github.com/dhis2/facility-hub/internal/store"
 	"github.com/dhis2/facility-hub/internal/tracker"
 )
@@ -81,13 +82,82 @@ func (h *Hub) StoreCentral(userID int64, payload tracker.M, a Answer) ([]string,
 			slog.Error("closing the refusals an online save covers", "uid", it.UID, "err", err) // they stay open
 		}
 	}
-	if n, _ := h.Refusals.Resend(waiting, 0); n > 0 {
+	if err := h.dropReplaced(waiting, payload, a.Objects); err != nil {
+		slog.Error("the saves that waited for a fix stay refused: taking out what it replaced", "err", err)
+	} else if n, _ := h.Refusals.Resend(waiting, 0); n > 0 {
 		h.TriggerSync()
 	}
 	if err == nil {
 		h.ShareByRules(uids)
 	}
 	return uids, err
+}
+
+// dropReplaced takes a person's attributes that an online save set, in payload, out of
+// the older enrollments that waited for the person and are to be sent again: sent after
+// it, they would put back what the fix replaced. The rest of the enrollments goes.
+func (h *Hub) dropReplaced(waiting []*refusal.Refusal, payload tracker.M, persisted map[string]bool) error {
+	set := map[string]map[string]bool{} // by person, the attributes set
+	if len(waiting) > 0 {
+		for _, it := range tracker.Flatten(payload) {
+			if !persisted[it.UID] || !holdsAttributes(it) {
+				continue
+			}
+			te := h.personOf(it)
+			if set[te] == nil {
+				set[te] = map[string]bool{}
+			}
+			for _, a := range listOf(it.Data["attributes"]) {
+				set[te][tracker.Str(a, "attribute")] = true
+			}
+		}
+	}
+	for _, f := range waiting {
+		o := h.Index.Get(f.Object)
+		if o == nil || o.Kind != store.KindEnrollment || len(set[o.TE]) == 0 {
+			continue
+		}
+		b, err := h.Store.OutboxPayload(f.OutboxSeq)
+		var save tracker.M
+		if err != nil || json.Unmarshal(b, &save) != nil {
+			continue // damaged: refused at its turn
+		}
+		without := func(m tracker.M) (dropped bool) {
+			attrs, _ := m["attributes"].([]any)
+			kept := slices.DeleteFunc(slices.Clone(attrs), func(x any) bool {
+				a, _ := x.(tracker.M)
+				return set[o.TE][tracker.Str(a, "attribute")]
+			})
+			if len(kept) == len(attrs) {
+				return false
+			}
+			m["attributes"] = kept
+			return true
+		}
+		dropped := false
+		for _, e := range listOf(save["enrollments"]) { // an entry's payload is flat
+			dropped = tracker.Str(e, "enrollment") == o.UID && without(e) || dropped
+		}
+		if !dropped {
+			continue
+		}
+		if b, err = json.Marshal(save); err != nil {
+			return err
+		}
+		full := maps.Clone(h.Index.Full(o))
+		without(full)
+		shown := o.WithData(full)
+		if err := h.Store.Tx(context.Background(), func(tx *sql.Tx) error {
+			if err := h.Store.ReplaceTrackerPayload(tx, f.OutboxSeq, b); err != nil {
+				return err
+			}
+			return h.Store.PutObject(tx, shown.ToStore())
+		}); err != nil {
+			return err
+		}
+		h.Index.Put(shown)
+	}
+	return nil
 }
 
 // persistedOnly are the objects central persisted, of those a save sent.
@@ -378,8 +448,12 @@ func (u *upsert) merge(o *tracker.Obj, it *tracker.Item, old *tracker.Obj) bool 
 	if old.Stub || it.Data["hubStub"] == true || old.SyncState == store.SyncRejected {
 		// A stub never merges: merging would keep the old fields or the stub mark.
 		// Nor does central's version of a refused object: the local data is what
-		// central refused.
+		// central refused. A save holds only what the client sent: the rest of what
+		// central has stays, or the record would lack it until the next pull.
 		o.Data = u.answer(nil, it)
+		if u.a.From == Saved && !old.Stub && it.Data["hubStub"] != true {
+			o.Data = tracker.Merge(u.h.Refusals.WithoutRefused(old.UID, u.h.Index.Full(old)), it.Data)
+		}
 		return true
 	}
 	full := u.fulls[old.UID]
@@ -602,8 +676,66 @@ func (h *Hub) ImportOffline(userID int64, im *tracker.Importer, payload tracker.
 	return out, seq, err
 }
 
+// GoesAfter returns the latest pending save before the entry seq that the objects items
+// have to go after, 0 for none: one that holds one of them, or a parent of one (review
+// O-11), or values of the same person, whose attributes a save holds under the person or
+// under any of their enrollments.
+func (h *Hub) GoesAfter(items []*tracker.Item, seq int64) int64 {
+	var need []string
+	var after int64
+	for _, it := range items {
+		need = append(append(need, it.UID), refusal.Parents(it)...)
+		if !holdsAttributes(it) {
+			continue
+		}
+		te := h.personOf(it)
+		need = append(need, te)
+		for _, enr := range h.Index.EnrollmentsOf(te) {
+			seqs, err := h.Store.EarlierPendingSeqsFor(seq, enr.UID)
+			if err != nil {
+				slog.Warn("looking for earlier saves of a person", "err", err)
+			}
+			for _, s := range seqs {
+				if s > after && h.savesAttributes(s, enr.UID) {
+					after = s
+				}
+			}
+		}
+	}
+	return max(after, h.Store.EarlierPendingSeqFor(seq, need))
+}
+
+// personOf is the person whose attributes it holds: itself, or an enrollment's, which an
+// update may leave out.
+func (h *Hub) personOf(it *tracker.Item) string {
+	if it.Kind != store.KindEnrollment {
+		return it.UID
+	}
+	if o := h.Index.Get(it.UID); it.TE == "" && o != nil {
+		return o.TE
+	}
+	return it.TE
+}
+
+// holdsAttributes reports whether a save of it sets attributes of a person.
+func holdsAttributes(it *tracker.Item) bool {
+	attrs, _ := it.Data["attributes"].([]any)
+	return len(attrs) > 0
+}
+
+// savesAttributes reports whether the entry seq holds attributes under the enrollment
+// uid; one that cannot be read may, and is refused at its turn.
+func (h *Hub) savesAttributes(seq int64, uid string) bool {
+	b, err := h.Store.OutboxPayload(seq)
+	var p tracker.M
+	if err != nil || json.Unmarshal(b, &p) != nil {
+		return true
+	}
+	return slices.ContainsFunc(tracker.Flatten(p), func(it *tracker.Item) bool { return it.UID == uid && holdsAttributes(it) })
+}
+
 // persistImport writes the accepted objects and the outbox entry. The entry depends on
-// the latest pending entry that holds any object it references or updates.
+// the latest pending entry that holds any object it references or updates (GoesAfter).
 func (h *Hub) persistImport(userID int64, out *tracker.ImportOutcome, params string) (int64, error) {
 	if len(out.Accepted) == 0 {
 		return 0, nil
@@ -612,13 +744,9 @@ func (h *Hub) persistImport(userID int64, out *tracker.ImportOutcome, params str
 	if err != nil {
 		return 0, err
 	}
+	after := h.GoesAfter(tracker.Flatten(out.Flat), store.SavedOnline)
 	var seq int64
 	err = h.Store.Tx(context.Background(), func(tx *sql.Tx) error {
-		refs := slices.Clone(out.Parents)
-		for _, r := range out.Refs {
-			refs = append(refs, r.UID)
-		}
-		dep := h.Store.LatestPendingSeqFor(tx, refs)
 		for _, o := range out.Accepted {
 			if o.Slot == 0 {
 				o.Slot = h.Index.SlotFor(o.UID)
@@ -627,7 +755,7 @@ func (h *Hub) persistImport(userID int64, out *tracker.ImportOutcome, params str
 				return err
 			}
 		}
-		if seq, err = h.Store.AppendOutbox(tx, userID, payload, params, out.Refs, dep); err != nil {
+		if seq, err = h.Store.AppendOutbox(tx, userID, payload, params, out.Refs, after); err != nil {
 			return err
 		}
 		return h.Store.AddOutboxBases(tx, seq, out.Bases, out.Refs) // the overwrite count (sync/overwrites.go)

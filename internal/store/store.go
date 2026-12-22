@@ -232,7 +232,8 @@ CREATE INDEX agg_forms_ds ON agg_forms(data_set, fetched_at);
 	`CREATE INDEX objects_unsynced ON objects(sync_state) WHERE sync_state <> 'synced';`,
 	// 3: when an outbox entry first got an answer that was not an import report, so
 	// such an entry is refused after a day instead of retried for ever (push.go). A
-	// new column with a constant default: existing rows are not rewritten.
+	// new column with a constant default: existing rows are not rewritten. Not read any
+	// more: outages counted in it (unanswered_secs, step 10, took over).
 	`ALTER TABLE outbox ADD COLUMN failing_since TEXT NOT NULL DEFAULT '';`,
 	// 4: when central accepted an outbox entry, so sent entries leave the outbox
 	// SentOutboxKept later (PruneSentOutbox). A new column with a constant default:

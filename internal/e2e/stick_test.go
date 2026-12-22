@@ -786,3 +786,25 @@ func TestLastKeySlotStaysWithNewUserAdministrator(t *testing.T) {
 		t.Error("the slot stays although a colleague can open the hub")
 	}
 }
+
+// O-36: a slot whose user must log in online first opens no hub offline, so it does not
+// count as the other key that lets one go.
+func TestLastKeySlotThatOpensOfflineStays(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	e.web("nurse_a").login()
+	s := e.app.Hub.Store
+	nurse, _ := s.UserByName("nurse_a")
+	admin, _ := s.UserByName("hub_admin")
+	if len(nurse.WrappedDK) == 0 || len(admin.WrappedDK) == 0 {
+		t.Fatal("both have a key slot to begin with")
+	}
+	s.SetNeedsLogin(nurse.ID, true)
+	if gone, err := s.DropKeySlot(admin.ID); gone || err != nil {
+		t.Errorf("the only slot that opens the hub offline was dropped: %v %v", gone, err)
+	}
+	s.SetNeedsLogin(nurse.ID, false)
+	if gone, err := s.DropKeySlot(admin.ID); !gone || err != nil {
+		t.Errorf("the slot stays although a colleague can open the hub: %v %v", gone, err)
+	}
+}

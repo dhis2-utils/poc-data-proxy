@@ -345,10 +345,7 @@ func TestAggregatePushGoesOnPastAFailingEdit(t *testing.T) {
 	if n := h.Store.CountAggregatePending(); n != 1 {
 		t.Fatalf("aggregate edits pending after the 500: %d", n)
 	}
-	day := time.Now().Add(-25 * time.Hour).UTC().Format(time.RFC3339)
-	if _, err := h.Store.DB().Exec(`UPDATE outbox SET failing_since = ? WHERE failing_since <> ''`, day); err != nil {
-		t.Fatal(err)
-	}
+	unansweredFor(e, 24*time.Hour)
 	e.sync()
 	if n := h.Store.CountAggregatePending(); n != 0 {
 		t.Fatalf("still pending after a day of 500s: %d", n)

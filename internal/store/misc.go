@@ -331,6 +331,25 @@ func (s *Store) RefusedAt(uid string) string {
 	return at.String
 }
 
+// LastRefusal is the entry in which uid was refused last, of those in which it still is, and
+// its author; 0 when none. The times are central's, in whole seconds (and the hub's own
+// for a blocked object): of one second, the later entry.
+func (s *Store) LastRefusal(uid string) (seq, userID int64, err error) {
+	var last time.Time
+	rows, err := s.DB().Query(`SELECT i.outbox_seq, i.user_id, i.created_at FROM outbox_objects oo
+ JOIN issues i ON i.outbox_seq = oo.seq AND i.object_uid = oo.uid WHERE oo.uid = ? AND oo.state = ? ORDER BY oo.seq`, uid, ObjectRefused)
+	err = scanRows(rows, err, func(r *sql.Rows) error {
+		var n, user int64
+		var created string
+		err := r.Scan(&n, &user, &created)
+		if at := ParseTime(created).Truncate(time.Second); !at.Before(last) {
+			seq, userID, last = n, user, at
+		}
+		return err
+	})
+	return seq, userID, err
+}
+
 // ReportIssuesAgain has the object's issues reported to central again: its refusal was
 // superseded, and the issue on central says so.
 func (s *Store) ReportIssuesAgain(tx *sql.Tx, uid string) error {

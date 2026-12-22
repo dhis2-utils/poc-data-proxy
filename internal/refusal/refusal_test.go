@@ -167,7 +167,7 @@ func TestWhatWaitsForARefusedPerson(t *testing.T) {
 func TestOnlyThisModuleReadsIssues(t *testing.T) {
 	banned := []string{"AddIssue", "RejectObject", "Issues", "UnresolvedIssues", "OpenIssuesOf", "OpenIssueObjectsOf",
 		"RecordHasRejected", "ResolvedIssues", "DeleteIssue", "RefusedAt", "ReportIssuesAgain", "MarkIssueReported", "CountIssues",
-		"Requeue", "DiscardOutbox", "AcceptObject", "SavesOf"}
+		"Requeue", "DiscardOutbox", "AcceptObject", "SavesOf", "LastRefusal"}
 	root := filepath.Join("..", "..")
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -229,7 +229,7 @@ func TestCoversFields(t *testing.T) {
 		if json.Unmarshal([]byte(c.save), &save) != nil || json.Unmarshal([]byte(c.old), &old) != nil {
 			t.Fatal(name)
 		}
-		if got := coversFields(save, old); got != c.want {
+		if got := !Enters(Without(old, save)); got != c.want {
 			t.Errorf("%s: covered %v, want %v", name, got, c.want)
 		}
 	}

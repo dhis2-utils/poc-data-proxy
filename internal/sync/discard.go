@@ -155,7 +155,7 @@ func (w *Worker) replaceRefused(author int64, objs []*tracker.Obj, have map[stri
 		replaced[o.UID] = true
 		items = append(items, &tracker.Item{Kind: o.Kind, UID: o.UID, Data: data})
 	}
-	_, err := h.StoreCentral(author, flat(items), core.Answer{From: core.Discarded, Objects: replaced})
+	_, err := h.StoreCentral(author, tracker.Flat(items), core.Answer{From: core.Discarded, Objects: replaced})
 	return err
 }
 
@@ -176,7 +176,7 @@ func (w *Worker) gaveAttributes(o *tracker.Obj) bool {
 // person is central's version, read with the enrollment.
 func (w *Worker) takeBackAttributes(author int64, o *tracker.Obj, person tracker.M) error {
 	person["updatedAt"] = w.H.CentralTime(time.Now()) // for Android's next download, as replaceRefused
-	_, err := w.H.StoreCentral(author, flat([]*tracker.Item{{Kind: store.KindTrackedEntity, UID: o.TE, Data: person}}),
+	_, err := w.H.StoreCentral(author, tracker.Flat([]*tracker.Item{{Kind: store.KindTrackedEntity, UID: o.TE, Data: person}}),
 		core.Answer{From: core.Discarded, Program: o.Program})
 	return err
 }

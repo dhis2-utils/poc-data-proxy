@@ -10,13 +10,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/dhis2/facility-hub/internal/aggregate"
 	fc "github.com/dhis2/facility-hub/internal/fakecentral"
 	"github.com/dhis2/facility-hub/internal/store"
 )
@@ -742,6 +746,55 @@ func TestDamagedSaveDoesNotStopSync(t *testing.T) {
 	}
 }
 
+// A save that opens but holds no JSON is reported like a damaged one, whatever its kind,
+// and does not keep the others from central.
+func TestUnreadableSaveIsReported(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	h := e.app.Hub
+	a := e.web("nurse_a")
+	a.login()
+	e.sync()
+	e.offline()
+	a.json("POST", postSync, newPatient("BadTe000001", "BadEn000001", "First", "", nil), 200)
+	mustPutValue(t, a, fc.AggDeNum, "7")
+	a.json("POST", notePath, map[string]any{"value": "seen offline"}, 200)
+	entries, err := h.Store.PendingOutbox()
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("%d entries wait (%v), want 3", len(entries), err)
+	}
+	for _, en := range entries {
+		ct, err := h.Store.Seal(fmt.Sprintf("outbox:%d", en.Seq), en.Payload[:len(en.Payload)-1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Store.DB().Exec(`UPDATE outbox SET payload_enc = ? WHERE seq = ?`, ct, en.Seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.json("POST", postSync, newPatient("GodTe000001", "GodEn000001", "Second", "", nil), 200)
+	e.online()
+	e.sync()
+	if e.central.Object("GodTe000001") == nil {
+		t.Error("the readable save did not reach central")
+	}
+	open, err := h.Refusals.Open()
+	if err != nil || len(open.All) != 4 { // the person, the enrollment, the value and the note
+		t.Fatalf("open refusals: %+v %v, want 4", open, err)
+	}
+	for _, is := range open.All {
+		if !is.Why.Codes()["DAMAGED"] {
+			t.Errorf("%s %s refused as %+v, want DAMAGED", is.Kind, is.Object, is.Why)
+		}
+	}
+	if n := h.Store.CountOutbox(store.OutboxPending); n != 0 {
+		t.Errorf("%d entries still wait", n)
+	}
+	if why := h.StoreDamaged(); why != "" {
+		t.Errorf("the hub calls its store damaged, though the entries open: %s", why)
+	}
+}
+
 // unansweredFor has the saves central gives no answer wait for d already.
 func unansweredFor(e *env, d time.Duration) {
 	e.t.Helper()
@@ -750,13 +803,11 @@ func unansweredFor(e *env, d time.Duration) {
 	}
 }
 
-// daysPass moves the last attempt of the saves central gave no answer, and the first
-// answer that was no import report, three days back.
+// daysPass moves the last attempt of the saves central gave no answer three days back.
 func daysPass(e *env) {
 	e.t.Helper()
 	ago := time.Now().Add(-72 * time.Hour).UTC()
-	if _, err := e.app.Hub.Store.DB().Exec(`UPDATE outbox SET unanswered_at = iif(unanswered_at = '', '', ?),
- failing_since = iif(failing_since = '', '', ?)`, ago.Format(time.RFC3339Nano), ago.Format(time.RFC3339)); err != nil {
+	if _, err := e.app.Hub.Store.DB().Exec(`UPDATE outbox SET unanswered_at = ? WHERE unanswered_at <> ''`, ago.Format(time.RFC3339Nano)); err != nil {
 		e.t.Fatal(err)
 	}
 }
@@ -1145,5 +1196,151 @@ func TestHeartbeatGoesWhenCycleFails(t *testing.T) {
 	}
 	if after := beat(); before == nil || after == before {
 		t.Errorf("no heartbeat from the failed cycle: %v, was %v", after, before)
+	}
+}
+
+// Whichever request central cuts off or never answers, and wherever that ends the cycle,
+// the heartbeat goes (review O-08).
+func TestHeartbeatGoesWhateverIsCut(t *testing.T) {
+	for _, how := range []string{"cut off", "no answer"} {
+		t.Run(how, func(t *testing.T) {
+			e := newEnv(t)
+			var mu sync.Mutex
+			seen, target := map[string]bool{}, ""
+			e.cSrv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				req := r.Method + " " + r.URL.Path
+				mu.Lock()
+				seen[req] = true
+				hit := req == target
+				mu.Unlock()
+				if !hit {
+					e.central.ServeHTTP(w, r)
+					return
+				}
+				if how == "no answer" {
+					panic(http.ErrAbortHandler)
+				}
+				w.Header().Set("Content-Length", "1000")
+				w.Write([]byte(`{"instances":[`))
+			})
+			e.setup()
+			h := e.app.Hub
+			h.Cfg.AccessRefreshInterval = 0 // every cycle
+			a := e.web("nurse_a")
+			a.login()
+			e.sync()
+			status := "PUT /api/dataStore/facility-hub-status/" + h.HubID()
+			n := 0
+			save := func() { // one save of each kind waits
+				n++
+				e.offline()
+				a.json("POST", postSync, newPatient(fmt.Sprintf("CutTe%06d", n), fmt.Sprintf("CutEn%06d", n), "Cut", "", nil), 200)
+				mustPutValue(t, a, fc.AggDeNum, fmt.Sprint(n))
+				a.json("POST", notePath, map[string]any{"value": "seen offline"}, 200)
+				h.Store.MarkAggFormStale(aggregate.FormKey{DataSet: fc.AggDataSet, Period: time.Now().Format("200601"),
+					OrgUnit: fc.Facility, AOC: fc.AggCOC}.String())
+				e.online()
+			}
+			save()
+			mu.Lock()
+			clear(seen)
+			mu.Unlock()
+			e.sync()
+			mu.Lock()
+			steps := slices.Sorted(maps.Keys(seen))
+			mu.Unlock()
+			for _, step := range steps {
+				if step == status || step == "GET /api/system/ping" {
+					continue
+				}
+				save()
+				mu.Lock()
+				target = step
+				delete(seen, status)
+				mu.Unlock()
+				err := e.app.Worker.Cycle(context.Background())
+				mu.Lock()
+				if !seen[status] {
+					t.Errorf("%s: no heartbeat (the cycle: %v)", step, err)
+				}
+				target = ""
+				mu.Unlock()
+				e.app.Worker.Cycle(context.Background())
+			}
+			if len(steps) < 10 {
+				t.Errorf("only %d requests in a cycle: %v", len(steps), steps)
+			}
+		})
+	}
+}
+
+// Central fails on many saves in one push: whether it answers other requests is asked
+// once, not for each.
+func TestFailingSavesAskCentralOnce(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	a := e.web("nurse_a")
+	a.login()
+	e.sync()
+	e.offline()
+	for _, n := range []string{"1", "2", "3", "4", "5"} {
+		a.json("POST", postSync, newPatient("FlgTe00000"+n, "FlgEn00000"+n, "Waits", "", nil), 200)
+	}
+	mustPutValue(t, a, fc.AggDeNum, "7")
+	mustPutValue(t, a, fc.AggDeInt, "8")
+	e.online()
+	e.central.FailPaths = map[string]int{"/api/tracker": 500, "/api/dataValues": 500}
+	asked := func() int {
+		return e.central.RequestCount("GET /api/system/info") + e.central.RequestCount("GET /api/system/ping")
+	}
+	for range 2 { // a push does not go by the answer of the one before
+		before := asked()
+		e.app.Worker.Push(t.Context())
+		if n := asked() - before; n != 2 {
+			t.Errorf("%d requests besides the saves, want one ping and one system/info", n)
+		}
+	}
+	if n := e.app.Hub.Store.CountOutbox(store.OutboxPending); n != 7 {
+		t.Errorf("%d saves wait, want all 7", n)
+	}
+}
+
+// An outage that begins during a push refuses nothing, though central answered other
+// requests earlier in that push.
+func TestOutageDuringPushRefusesNothing(t *testing.T) {
+	e := newEnv(t)
+	var failing atomic.Bool
+	var posts atomic.Int32
+	e.cSrv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failing.Load() && r.URL.Path == "/api/tracker" {
+			posts.Add(1)
+			w.WriteHeader(500)
+			return
+		}
+		if failing.Load() && posts.Load() > 1 && r.URL.Path != "/api/system/ping" {
+			w.WriteHeader(500) // the outage begins with the second save
+			return
+		}
+		e.central.ServeHTTP(w, r)
+	})
+	e.setup()
+	h := e.app.Hub
+	a := e.web("nurse_a")
+	a.login()
+	e.offline()
+	a.json("POST", postSync, newPatient("FlgTe000001", "FlgEn000001", "First", "", nil), 200)
+	a.json("POST", postSync, newPatient("FlgTe000002", "FlgEn000002", "Second", "", nil), 200)
+	e.online()
+	if _, err := h.Store.DB().Exec(`UPDATE outbox SET unanswered_at = ?, unanswered_secs = ? WHERE seq = (SELECT max(seq) FROM outbox)`,
+		time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano), int((24 * time.Hour).Seconds())); err != nil {
+		t.Fatal(err)
+	}
+	failing.Store(true)
+	e.app.Worker.Push(t.Context())
+	if posts.Load() != 2 {
+		t.Fatalf("%d saves sent, want both", posts.Load())
+	}
+	if n := h.Store.CountIssues(); n != 0 {
+		t.Errorf("the outage refused a save: %d issues", n)
 	}
 }

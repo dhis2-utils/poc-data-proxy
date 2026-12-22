@@ -49,8 +49,6 @@ type ImportOutcome struct {
 	Accepted []*Obj
 	Flat     M // accepted objects as a flat payload, for the outbox
 	Refs     []store.OutboxRef
-	// Parents are UIDs the accepted objects reference (used for depends_on_seq).
-	Parents []string
 	// Atomic is set when atomicMode=ALL rejected everything because of an error.
 	Atomic bool
 	// Bases are central's updatedAt of the copies these saves edit, by UID, for objects
@@ -104,13 +102,12 @@ type Importer struct {
 	pending     map[string]*Obj // accepted in this payload
 	rejected    map[string]bool
 	outcome     *ImportOutcome
-	parentsSeen map[string]bool
 }
 
 // Import validates every object, accepting what passes (atomicMode=OBJECT behaviour).
 // Nothing is written; the caller persists Accepted.
 func (im *Importer) Import(payload M) *ImportOutcome {
-	im.pending, im.rejected, im.parentsSeen = map[string]*Obj{}, map[string]bool{}, map[string]bool{}
+	im.pending, im.rejected = map[string]*Obj{}, map[string]bool{}
 	im.outcome = &ImportOutcome{Flat: M{"trackedEntities": []any{}, "enrollments": []any{}, "events": []any{}, "relationships": []any{}}}
 	if im.Strategy == "" {
 		im.Strategy = "CREATE_AND_UPDATE"
@@ -143,11 +140,8 @@ func (im *Importer) Import(payload M) *ImportOutcome {
 			store.KindEvent: "events", store.KindRelationship: "relationships"}[it.Kind]
 		im.outcome.Flat[key] = append(im.outcome.Flat[key].([]any), it.Data)
 	}
-	for p := range im.parentsSeen {
-		im.outcome.Parents = append(im.outcome.Parents, p)
-	}
 	if im.AtomicAll && len(im.outcome.Errors) > 0 && len(im.outcome.Accepted) > 0 {
-		im.outcome.Accepted, im.outcome.Refs, im.outcome.Parents = nil, nil, nil
+		im.outcome.Accepted, im.outcome.Refs = nil, nil
 		im.outcome.Flat = M{"trackedEntities": []any{}, "enrollments": []any{}, "events": []any{}, "relationships": []any{}}
 		im.outcome.Atomic = true
 	}
@@ -168,7 +162,6 @@ func (im *Importer) resolve(uid string) (o *Obj, parentRejected bool) {
 		return p, false
 	}
 	if o := im.Ix.Get(uid); im.Ix.CanRead(im.V, o) {
-		im.parentsSeen[uid] = true
 		return o, false
 	}
 	return nil, false
@@ -203,9 +196,6 @@ func (im *Importer) existing(it *Item) (*Obj, []ErrorReport) {
 		return nil, im.errf(it, code, "%s: `%s`, is already deleted and can't be modified.", TrackerType(it.Kind), it.UID)
 	case old != nil && im.Strategy == "CREATE":
 		return nil, im.errf(it, "E1030", "%s `%s` already exists", it.Kind, it.UID)
-	}
-	if old != nil {
-		im.parentsSeen[it.UID] = true
 	}
 	return old, nil
 }

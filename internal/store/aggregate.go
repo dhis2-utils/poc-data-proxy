@@ -122,7 +122,8 @@ func (s *Store) AppendAggregate(tx *sql.Tx, userID int64, payload []byte, cell, 
 			if err != nil {
 				return 0, err
 			}
-			_, err = tx.Exec(`UPDATE outbox SET payload_enc=?, created_at=? WHERE seq=?`, ct, Now(), seq)
+			// A new value was not tried yet: its day without an answer starts again.
+			_, err = tx.Exec(`UPDATE outbox SET payload_enc=?, created_at=?, unanswered_at='', unanswered_secs=0 WHERE seq=?`, ct, Now(), seq)
 			return seq, err
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -232,17 +233,6 @@ func (s *Store) FinishOutboxIfUnchanged(seq int64, state, lastError string, push
 	return finished, err
 }
 
-// EarlierPendingFor reports whether a pending entry before seq refers to uid (a cell
-// without its field, or a form): aggregate entries of one cell, and a form's
-// completion, are pushed in the order they were made even when an earlier author's
-// entries must wait.
-func (s *Store) EarlierPendingFor(seq int64, uid string) bool {
-	var n int
-	s.DB().QueryRow(`SELECT count(*) FROM outbox o JOIN outbox_objects b ON b.seq=o.seq
- WHERE o.state=? AND o.seq<? AND b.uid=?`, OutboxPending, seq, uid).Scan(&n)
-	return n > 0
-}
-
 // UserHasPendingFor reports whether an aggregate entry of the user that refers to uid
 // (a cell without its field, or a form) is pending.
 func (s *Store) UserHasPendingFor(userID int64, uid string) bool {
@@ -250,15 +240,4 @@ func (s *Store) UserHasPendingFor(userID int64, uid string) bool {
 	s.DB().QueryRow(`SELECT count(*) FROM outbox o JOIN outbox_objects b ON b.seq=o.seq
  WHERE o.state=? AND o.kind=? AND o.user_id=? AND b.uid=?`, OutboxPending, OutboxAggregate, userID, uid).Scan(&n)
 	return n > 0
-}
-
-// DependOnEarlier records that the entry seq waits for the latest pending entry before
-// it that refers to uid (EarlierPendingFor), as AppendOutbox records it for tracker
-// saves: the push skips it, and PendingAuthors does not count it, until that one is
-// done. Recorded at push, not when the edit is stored: which of a form's edits stays
-// waiting, and so holds a completion back, shows only then.
-func (s *Store) DependOnEarlier(seq int64, uid string) error {
-	_, err := s.write(`UPDATE outbox SET depends_on_seq=(SELECT max(o.seq) FROM outbox o JOIN outbox_objects b ON b.seq=o.seq
- WHERE o.state=? AND o.seq<? AND b.uid=?) WHERE seq=?`, OutboxPending, seq, uid, seq)
-	return err
 }

@@ -253,16 +253,7 @@ func assignUIDs(r *http.Request, body []byte) []byte {
 
 // filterPayload keeps only persisted objects (flattened).
 func filterPayload(payload tracker.M, persisted map[string]bool) tracker.M {
-	out := tracker.M{"trackedEntities": []any{}, "enrollments": []any{}, "events": []any{}, "relationships": []any{}}
-	for _, it := range tracker.Flatten(payload) {
-		if !persisted[it.UID] {
-			continue
-		}
-		key := map[string]string{store.KindTrackedEntity: "trackedEntities", store.KindEnrollment: "enrollments",
-			store.KindEvent: "events", store.KindRelationship: "relationships"}[it.Kind]
-		out[key] = append(out[key].([]any), it.Data)
-	}
-	return out
+	return tracker.Flat(slices.DeleteFunc(tracker.Flatten(payload), func(it *tracker.Item) bool { return !persisted[it.UID] }))
 }
 
 // split turns /api/tracker/events/UID into ("events", "UID").

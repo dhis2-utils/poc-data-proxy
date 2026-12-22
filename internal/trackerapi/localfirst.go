@@ -170,12 +170,14 @@ func (a *API) record(uid string) string {
 	return o.UID
 }
 
-// fillRefused completes a save of the user's own refused objects with the hub's copy and
-// the refused values, which that copy may lack (refusal.ValuesOf):
+// fillRefused completes a save of the user's own refused objects with the refused values
+// (refusal.ValuesOf), and for a record central never had with the hub's whole copy:
 // Android Capture sends only the fields changed since its last sync, and the hub took
 // the refused version, so a fix of one field would reach central without the others,
 // and a new record would be created from that field alone (FINDINGS.md, "Fixed from
-// Android"). Others' saves go as sent: the hub's copy holds what the author entered.
+// Android"). Of a record central has, the copy's other values are central's own: sent
+// along, they would close an earlier refusal of those fields that nobody decided on.
+// Others' saves go as sent: the hub's copy holds what the author entered.
 func (a *API) fillRefused(sess *core.Session, r *http.Request, body []byte) []byte {
 	var p tracker.M
 	if r.Method != http.MethodPost || strings.TrimSuffix(r.URL.Path, "/") != "/api/tracker" ||
@@ -195,25 +197,21 @@ func (a *API) fillRefused(sess *core.Session, r *http.Request, body []byte) []by
 			asked = true
 		}
 		if slices.Contains(own, it.UID) {
-			refused, err := a.H.Refusals.ValuesOf(it.UID)
+			fill, err := a.H.Refusals.ValuesOf(o, sess.UserID)
 			if err != nil {
 				slog.Error("reading the refused values of a record being fixed", "uid", it.UID, "err", err)
 				continue // sent as it is, the refusal stays open
 			}
-			it.Data, filled = tracker.Merge(tracker.Merge(a.H.Index.Full(o), refused), it.Data), true
+			if a.H.Store.NeverOnCentral(it.UID) {
+				fill = tracker.Merge(a.H.Index.Full(o), fill)
+			}
+			it.Data, filled = tracker.Merge(fill, it.Data), true
 		}
 	}
 	if !filled {
 		return body
 	}
-	flat := tracker.M{}
-	for _, it := range items {
-		key := map[string]string{store.KindTrackedEntity: "trackedEntities", store.KindEnrollment: "enrollments",
-			store.KindEvent: "events", store.KindRelationship: "relationships"}[it.Kind]
-		l, _ := flat[key].([]any)
-		flat[key] = append(l, it.Data)
-	}
-	out, err := json.Marshal(flat)
+	out, err := json.Marshal(tracker.Flat(items))
 	if err != nil {
 		return body
 	}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,13 +108,9 @@ func TestValuesAndNotesRefusedAfterADayOfForeignAnswers(t *testing.T) {
 	a.json("POST", notePath, map[string]any{"value": "seen offline"}, 200)
 	e.central.FailHTML = map[string]int{"/api/dataValues": 200, notePath: 200}
 	e.online()
-	for range 2 { // the first page, and one a day later
-		e.sync()
-		if _, err := h.Store.DB().Exec(`UPDATE outbox SET failing_since = ? WHERE failing_since <> ''`,
-			time.Now().Add(-25*time.Hour).UTC().Format(time.RFC3339)); err != nil {
-			t.Fatal(err)
-		}
-	}
+	e.sync()
+	unansweredFor(e, 24*time.Hour)
+	e.sync()
 	if n, sent := h.Store.CountOutbox(store.OutboxRejected), h.Store.CountOutbox(store.OutboxSynced); n != 2 || sent != 0 {
 		t.Errorf("after a day of pages: %d refused, %d marked sent; want 2 and 0", n, sent)
 	}
@@ -138,7 +135,7 @@ func TestCutRefusalOfValueAndNoteAskedAgain(t *testing.T) {
 	e.central.SoftDelete("SeedEv00001")
 	e.central.CutResponse = map[string]int{"POST /api/dataValues": 1, "POST " + notePath: 1}
 	e.online()
-	for i, want := range []int{2, 1, 0} { // each cut answer stops the push
+	for i, want := range []int{2, 0} { // a cut answer does not stop the push: central answers others
 		e.app.Worker.Push(context.Background())
 		if n := h.Store.CountOutbox(store.OutboxPending); n != want {
 			t.Fatalf("push %d: %d pending, want %d", i+1, n, want)
@@ -353,10 +350,7 @@ func TestForeignAnswersToValuesHoldUpNothingElse(t *testing.T) {
 	if n := h.Store.CountOutbox(store.OutboxPending); n != 3 {
 		t.Errorf("%d entries wait, want the three values", n)
 	}
-	if _, err := h.Store.DB().Exec(`UPDATE outbox SET failing_since = ? WHERE failing_since <> ''`,
-		time.Now().Add(-25*time.Hour).UTC().Format(time.RFC3339)); err != nil {
-		t.Fatal(err)
-	}
+	unansweredFor(e, 24*time.Hour)
 	e.sync()
 	if n, r := h.Store.CountOutbox(store.OutboxPending), h.Store.CountIssues(); n != 0 || r != 3 {
 		t.Errorf("after a day: %d wait and %d are refused, want 0 and 3", n, r)
@@ -427,4 +421,231 @@ func TestOwnWaitingEditIsCorrectedOnTheHub(t *testing.T) {
 	if e.central.Complete(fc.AggDataSet, pe, fc.AggCOC) {
 		t.Error("the clerk reopened the form, central ends with it completed")
 	}
+}
+
+// A value and a note central never answers hold up neither the other saves, the pulls
+// nor the heartbeat, and are refused after a day of that, not before (review O-08).
+func TestUnansweredValueAndNoteHoldUpNothing(t *testing.T) {
+	for _, mode := range []string{"504", "no answer", "cut off"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newEnv(t)
+			var broken atomic.Bool
+			e.cSrv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if broken.Load() && r.Method == "POST" && (r.URL.Path == "/api/dataValues" || r.URL.Path == notePath) {
+					switch mode {
+					case "504":
+						w.WriteHeader(http.StatusGatewayTimeout)
+						return
+					case "cut off":
+						w.Header().Set("Content-Length", "1000")
+						w.Write([]byte(`{"httpStatus":`))
+						return
+					}
+					panic(http.ErrAbortHandler)
+				}
+				e.central.ServeHTTP(w, r)
+			})
+			e.setup()
+			h := e.app.Hub
+			a := e.web("nurse_a")
+			a.login()
+			e.sync()
+			e.offline()
+			mustPutValue(t, a, fc.AggDeNum, "7")
+			a.json("POST", notePath, map[string]any{"value": "seen offline"}, 200)
+			a.json("POST", postSync, newPatient("AftTe000001", "AftEn000001", "After", "", nil), 200)
+			broken.Store(true)
+			e.online()
+			e.central.Seed("NewTe000001", "NewEn000001", "OnCentral", "", nil)
+			delete(e.central.DataStore["facility-hub-status"], h.HubID())
+			cycle := func() {
+				t.Helper()
+				h.Monitor.Probe(context.Background(), e.cSrv.URL)
+				if err := e.app.Worker.Cycle(context.Background()); err != nil {
+					t.Errorf("the cycle failed: %v", err)
+				}
+			}
+			cycle()
+			if e.central.Object("AftTe000001") == nil {
+				t.Error("the save after them did not reach central")
+			}
+			if h.Index.Get("NewTe000001") == nil {
+				t.Error("nothing was pulled")
+			}
+			if e.central.DataStoreValue("facility-hub-status", h.HubID()) == nil {
+				t.Error("no heartbeat was sent")
+			}
+			for range 5 {
+				cycle()
+			}
+			if n := h.Store.CountIssues(); n != 0 {
+				t.Fatalf("refused within the day: %d issues", n)
+			}
+			unansweredFor(e, 24*time.Hour)
+			cycle()
+			open, err := h.Refusals.Open()
+			if err != nil || len(open.All) != 2 || h.Store.CountOutbox(store.OutboxPending) != 0 {
+				t.Fatalf("not refused after a day: %+v %v\n%s", open, err, outboxSummary(e))
+			}
+			for _, is := range open.All {
+				if !is.Why.Codes()["NO_ANSWER"] || (is.Why.Edit == nil && is.Why.Note == nil) {
+					t.Errorf("refused as %+v, want NO_ANSWER with what was entered", is.Why)
+				}
+			}
+			// A manager's resend, once central answers again, brings both there.
+			broken.Store(false)
+			if _, err := h.Refusals.Resend(open.All, 0); err != nil {
+				t.Fatal(err)
+			}
+			cycle()
+			if v, n := valueOnCentral(e, fc.AggDeNum), notesOnCentral(e); v != "7" || n != 1 {
+				t.Errorf("after the resend central has the value %q and %d notes", v, n)
+			}
+		})
+	}
+}
+
+// However long an outage is, it refuses no value and no note: neither when central
+// answers nothing, nor when only its ping does and the rest fails or is a page.
+func TestOutageRefusesNoValueOrNote(t *testing.T) {
+	for name, answer := range map[string]func(w http.ResponseWriter, r *http.Request) bool{
+		"no answer": func(http.ResponseWriter, *http.Request) bool { panic(http.ErrAbortHandler) },
+		"500 to all but the ping": func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != "/api/system/ping" {
+				w.WriteHeader(500)
+			}
+			return r.URL.Path != "/api/system/ping"
+		},
+		"a page to all but the ping": func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != "/api/system/ping" {
+				w.WriteHeader(403)
+				w.Write([]byte("<html>maintenance</html>"))
+			}
+			return r.URL.Path != "/api/system/ping"
+		},
+	} {
+		for _, kind := range []string{"value", "note"} {
+			t.Run(name+", "+kind, func(t *testing.T) {
+				e := newEnv(t)
+				var down atomic.Bool
+				e.cSrv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if !down.Load() || !answer(w, r) {
+						e.central.ServeHTTP(w, r)
+					}
+				})
+				e.setup()
+				h := e.app.Hub
+				a := e.web("nurse_a")
+				a.login()
+				e.sync()
+				e.offline()
+				if kind == "value" {
+					mustPutValue(t, a, fc.AggDeNum, "7")
+				} else {
+					a.json("POST", notePath, map[string]any{"value": "seen offline"}, 200)
+				}
+				e.online()
+				down.Store(true)
+				for range 30 { // an hour at most counts for each, if any does
+					e.app.Worker.Push(context.Background())
+					daysPass(e)
+				}
+				if n, p := h.Store.CountIssues(), h.Store.CountOutbox(store.OutboxPending); n != 0 || p != 1 {
+					t.Fatalf("%d issues, %d pending; want 0 and 1", n, p)
+				}
+				down.Store(false)
+				e.online()
+				e.sync()
+				if n := h.Store.CountOutbox(store.OutboxSynced); n != 1 {
+					t.Errorf("after the outage it did not reach central\n%s", outboxSummary(e))
+				}
+			})
+		}
+	}
+}
+
+// A correction of a waiting value has a day of its own: it was not tried yet.
+func TestCorrectedValueGetsItsOwnDay(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	h := e.app.Hub
+	a := e.web("nurse_a")
+	a.login()
+	e.sync()
+	e.offline()
+	mustPutValue(t, a, fc.AggDeNum, "7")
+	e.central.FailPaths = map[string]int{"/api/dataValues": 500}
+	e.online()
+	e.sync()
+	unansweredFor(e, 24*time.Hour)
+	e.offline()
+	mustPutValue(t, a, fc.AggDeNum, "8")
+	e.online()
+	e.sync()
+	if n, r := h.Store.CountOutbox(store.OutboxPending), h.Store.CountIssues(); n != 1 || r != 0 {
+		t.Errorf("the correction at its first try: %d pending, %d refused; want 1 and 0", n, r)
+	}
+}
+
+// A page a proxy answers, whatever its status, says nothing about what a user may enter
+// or whether a form is locked: the hub keeps what it holds. DHIS2's own refusal counts.
+func TestOnlyCentralTakesFormsAway(t *testing.T) {
+	const metadata, forms = "/api/42/dataEntry/metadata", "/api/42/dataEntry/dataValues"
+	for _, status := range []int{403, 404} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			e := newEnv(t)
+			e.setup()
+			h := e.app.Hub
+			e.web("nurse_a").login()
+			u, _ := h.Store.UserByName("nurse_a")
+			has := func() bool {
+				t.Helper()
+				if err := h.RefreshAccess(context.Background(), u.ID); err != nil {
+					t.Fatal(err)
+				}
+				acc := h.AggAccess(u.ID)
+				return acc != nil && acc.DataSets[fc.AggDataSet] != nil
+			}
+			e.central.FailHTML = map[string]int{metadata: status}
+			if !has() {
+				t.Error("a page took the user's aggregate access away")
+			}
+			e.central.FailHTML = nil
+			e.central.FailPaths = map[string]int{metadata: status}
+			if has() {
+				t.Error("the access stays after central's own refusal")
+			}
+		})
+	}
+	t.Run("a form", func(t *testing.T) {
+		e := newEnv(t)
+		pe := time.Now().Format("200601")
+		e.setup()
+		h := e.app.Hub
+		a := e.web("nurse_a")
+		a.login()
+		e.central.SetAggValue(pe, fc.AggDeNum, fc.AggCOC, fc.AggCOC, "11", "someone")
+		e.sync()
+		key := aggregate.FormKey{DataSet: fc.AggDataSet, Period: pe, OrgUnit: fc.Facility, AOC: fc.AggCOC}.String()
+		locked := func() bool {
+			t.Helper()
+			h.Store.MarkAggFormStale(key)
+			e.app.Worker.Cycle(context.Background())
+			f, err := h.Store.GetAggForm(key)
+			var form aggregate.Form
+			if err != nil || f == nil || json.Unmarshal(f.Body, &form) != nil {
+				t.Fatalf("no form (%v)", err)
+			}
+			return form["lockStatus"] == aggregate.Locked
+		}
+		e.central.FailHTML = map[string]int{forms: 409}
+		if locked() {
+			t.Error("a page locked the form")
+		}
+		e.central.FailHTML = nil
+		e.central.FailPaths = map[string]int{forms: 409}
+		if !locked() {
+			t.Error("central's own 409 did not lock the form")
+		}
+	})
 }

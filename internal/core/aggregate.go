@@ -72,7 +72,8 @@ func (h *Hub) APIMinor() string {
 // RefreshAggAccess fetches the user's dataEntry/metadata: the data sets they may
 // enter. The answer is also cached for the app, which asks for it at start-up, so
 // the app opens offline for users who never opened it online through the hub. A
-// user without the app's authority gets 403 or an empty list: no aggregate access.
+// user without the app's authority gets central's 403 or an empty list: no aggregate
+// access. A 403 or 404 that is not DHIS2's own (a proxy's page) says nothing about it.
 func (h *Hub) RefreshAggAccess(ctx context.Context, userID int64, auth central.Auth, l *access.List) error {
 	path := "/api/" + h.APIMinor() + "/dataEntry/metadata"
 	authorities, stamp := l.Authorities, accessStamp(l)
@@ -111,8 +112,9 @@ func (h *Hub) RefreshAggAccess(ctx context.Context, userID int64, auth central.A
 		return fmt.Errorf("dataEntry/metadata: central's answer was cut off: %w", err)
 	}
 	a := &aggregate.Access{}
-	switch resp.StatusCode {
-	case http.StatusNotModified:
+	herr := &central.HTTPError{Status: resp.StatusCode, Body: b}
+	switch {
+	case resp.StatusCode == http.StatusNotModified:
 		// The authorities are the hub's own reading of the user, not in the answer.
 		if cp := *old; cp.Bypass != aggregate.Bypass(authorities) {
 			cp.Bypass = aggregate.Bypass(authorities)
@@ -120,7 +122,7 @@ func (h *Hub) RefreshAggAccess(ctx context.Context, userID int64, auth central.A
 		} else {
 			return nil
 		}
-	case http.StatusOK:
+	case resp.StatusCode == http.StatusOK:
 		if a, err = aggregate.ParseMetadata(b, authorities); err != nil {
 			return fmt.Errorf("dataEntry/metadata: %w", err)
 		}
@@ -140,9 +142,10 @@ func (h *Hub) RefreshAggAccess(ctx context.Context, userID int64, auth central.A
 		if err := h.Store.SetState(aggStampKey(userID), []byte(stamp)); err != nil {
 			return err
 		}
-	case http.StatusForbidden, http.StatusNotFound: // no aggregate data entry for this user
+	case (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound) && central.FromCentral(herr):
+		// No aggregate data entry for this user.
 	default: // keep the last answer
-		return &central.HTTPError{Status: resp.StatusCode, Body: b}
+		return herr
 	}
 	js, _ := json.Marshal(a)
 	if err := h.Store.SetState(aggAccessKey(userID), js); err != nil {

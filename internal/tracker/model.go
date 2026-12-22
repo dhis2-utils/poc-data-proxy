@@ -150,6 +150,17 @@ func Flatten(payload M) []*Item {
 	return append(out, rels...)
 }
 
+// Flat is the flat payload of items, as the hub sends and keeps saves.
+func Flat(items []*Item) M {
+	out := M{"trackedEntities": []any{}, "enrollments": []any{}, "events": []any{}, "relationships": []any{}}
+	for _, it := range items {
+		key := map[string]string{store.KindTrackedEntity: "trackedEntities", store.KindEnrollment: "enrollments",
+			store.KindEvent: "events", store.KindRelationship: "relationships"}[it.Kind]
+		out[key] = append(out[key].([]any), it.Data)
+	}
+	return out
+}
+
 func asM(v any) M { m, _ := v.(M); return m }
 
 func strip(m M) M {

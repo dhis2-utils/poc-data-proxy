@@ -92,11 +92,7 @@ func (s *Store) AppendOutbox(tx *sql.Tx, userID int64, payload []byte, params st
 		return 0, err
 	}
 	seq, _ := res.LastInsertId()
-	ct, err := s.Seal(fmt.Sprintf("outbox:%d", seq), payload)
-	if err != nil {
-		return 0, err
-	}
-	if _, err := tx.Exec(`UPDATE outbox SET payload_enc=? WHERE seq=?`, ct, seq); err != nil {
+	if err := s.ReplaceTrackerPayload(tx, seq, payload); err != nil {
 		return 0, err
 	}
 	for _, r := range refs {
@@ -265,6 +261,30 @@ func (s *Store) EarlierPendingSeqFor(seq int64, uids []string) int64 {
 	return latestPendingBefore(s.DB(), seq, uids)
 }
 
+// EarlierPendingSeqsFor are all such entries in which uid waits.
+func (s *Store) EarlierPendingSeqsFor(seq int64, uid string) ([]int64, error) {
+	var seqs []int64
+	rows, err := s.DB().Query(`SELECT o.seq FROM outbox o JOIN outbox_objects oo ON oo.seq=o.seq
+ WHERE o.state=? AND o.seq<? AND oo.state=? AND oo.uid=?`, OutboxPending, seq, ObjectWaiting, uid)
+	err = scanRows(rows, err, func(r *sql.Rows) error {
+		var n int64
+		err := r.Scan(&n)
+		seqs = append(seqs, n)
+		return err
+	})
+	return seqs, err
+}
+
+// ReplaceTrackerPayload replaces what the tracker entry seq holds.
+func (s *Store) ReplaceTrackerPayload(tx *sql.Tx, seq int64, payload []byte) error {
+	ct, err := s.Seal(fmt.Sprintf("outbox:%d", seq), payload)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE outbox SET payload_enc=? WHERE seq=?`, ct, seq)
+	return err
+}
+
 type rowQuerier interface {
 	QueryRow(string, ...any) *sql.Row
 }
@@ -429,7 +449,7 @@ func (s *Store) NoteAttempt(seq int64, lastError string) error {
 // other saves. An attempt comes every sync interval, 15 minutes by default.
 const maxUnansweredGap = time.Hour
 
-// NoteUnanswered records an attempt of a tracker entry that brought no decision from
+// NoteUnanswered records an attempt of an entry that brought no decision from
 // central: no answer, a plain 500 or one that is no import report. It returns how long
 // this has gone on while central answered other requests: the time since the attempt
 // before, up to maxUnansweredGap, is added when others is true, so that an outage adds
@@ -453,19 +473,6 @@ func (s *Store) NoteUnanswered(seq int64, lastError string, others bool) (time.D
 		return err
 	})
 	return time.Duration(secs) * time.Second, err
-}
-
-// FailingSince records that the entry, an aggregate edit or a note, got an answer that
-// says nothing about it, unless an earlier one is recorded, and returns when the first came.
-func (s *Store) FailingSince(seq int64) time.Time {
-	s.write(`UPDATE outbox SET failing_since=? WHERE seq=? AND failing_since=''`, time.Now().UTC().Format(time.RFC3339), seq)
-	var since string
-	s.DB().QueryRow(`SELECT failing_since FROM outbox WHERE seq=?`, seq).Scan(&since)
-	t, err := time.Parse(time.RFC3339, since)
-	if err != nil {
-		return time.Now()
-	}
-	return t
 }
 
 // CountAggregatePending: aggregate edits and completions waiting to be pushed.
@@ -558,7 +565,7 @@ func (s *Store) Requeue(saves []OutboxObject, userID int64) (int, error) {
 					return err
 				}
 			}
-			if res, err = tx.Exec(`UPDATE outbox SET state=?, failing_since='', unanswered_at='', unanswered_secs=0, user_id=coalesce(?, user_id) WHERE state IN (?,?) AND seq=?`,
+			if res, err = tx.Exec(`UPDATE outbox SET state=?, unanswered_at='', unanswered_secs=0, user_id=coalesce(?, user_id) WHERE state IN (?,?) AND seq=?`,
 				OutboxPending, as, OutboxRejected, OutboxPartial, o.Seq); err != nil {
 				return err
 			}

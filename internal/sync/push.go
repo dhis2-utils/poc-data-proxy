@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -38,7 +39,7 @@ func (w *Worker) Push(ctx context.Context) error {
 	w.pushMu.Lock()
 	defer w.pushMu.Unlock()
 	h := w.H
-	w.pushAnswered = false
+	w.pushAnswered, w.answersOthers = false, false
 	if h.Upgrading.Load() {
 		return nil
 	}
@@ -71,7 +72,7 @@ func (w *Worker) Push(ctx context.Context) error {
 		}
 		var res pushResult
 		if e.Damaged != nil {
-			err = w.refuseDamaged(e)
+			err = w.refuseDamaged(e, e.Damaged)
 		} else if e.Kind == store.OutboxAggregate {
 			res, err = w.pushAggregate(ctx, e)
 		} else if e.Kind == store.OutboxNote {
@@ -128,13 +129,16 @@ func (w *Worker) rejectOwn(e *store.OutboxEntry, it *tracker.Item, code, msg str
 		Message: msg, TrackerType: tracker.TrackerType(it.Kind), UID: it.UID}}}, "")
 }
 
-// refuseDamaged refuses an entry whose payload the disk damaged: the other saves go on,
-// a hub manager sees which records it held, and the hub says its store is damaged
-// (review O-15).
-func (w *Worker) refuseDamaged(e *store.OutboxEntry) error {
+// errUnreadable: the entry opens, but holds no save. It names no value of it, for the log.
+var errUnreadable = errors.New("the entry opens, but its payload cannot be read")
+
+// refuseDamaged refuses an entry whose payload the disk damaged, or cannot be read
+// (errUnreadable): the other saves go on, a hub manager sees which records it held, and
+// the hub says its store is damaged when why says so (review O-15).
+func (w *Worker) refuseDamaged(e *store.OutboxEntry, why error) error {
 	h := w.H
-	h.NoteStoreErr(e.Damaged)
-	slog.Error("a save in the outbox is damaged", "seq", e.Seq, "err", e.Damaged)
+	h.NoteStoreErr(why)
+	slog.Error("a save in the outbox is damaged", "seq", e.Seq, "err", why)
 	refs, err := h.Store.RefsOf(e.Seq)
 	if err != nil {
 		return err
@@ -166,12 +170,12 @@ func (w *Worker) refuseDamaged(e *store.OutboxEntry) error {
 // each can take the client's whole time-out.
 const maxUnanswered = 3
 
-// noAnswer handles a tracker save that got no answer, or only one that the way to
+// noAnswer handles a save of any kind that got no answer, or only one that the way to
 // central gives (a gateway's time-out). When central does not answer another request
 // either, the push stops, err or not, and nothing counts against the save. When it does,
-// the push goes on with the others, and the save is refused after a day of this, as one
-// central fails on (failingRefusedAfter), so that a hub manager sees it.
-func (w *Worker) noAnswer(ctx context.Context, e *store.OutboxEntry, why string, err error) (pushResult, error) {
+// the push goes on with the others, and the save is refused (refuse) after a day of this, as
+// one central fails on (failingRefusedAfter), so that a hub manager sees it.
+func (w *Worker) noAnswer(ctx context.Context, e *store.OutboxEntry, why string, err error, refuse func() error) (pushResult, error) {
 	h := w.H
 	others := w.centralAnswers(ctx)
 	unanswered, serr := h.Store.NoteUnanswered(e.Seq, why, others)
@@ -183,9 +187,31 @@ func (w *Worker) noAnswer(ctx context.Context, e *store.OutboxEntry, why string,
 	}
 	slog.Warn("push: central gave a save no answer, and answers others", "seq", e.Seq, "for", unanswered, "why", why)
 	if unanswered >= failingRefusedAfter {
-		return pushResult{unanswered: true}, w.refuseUnanswered(e)
+		return pushResult{unanswered: true}, refuse()
 	}
 	return pushResult{unanswered: true}, nil
+}
+
+// failsOn notes that central fails on a save (a plain 500, or a page that is no answer of
+// DHIS2's), and reports whether it answers other requests, and whether the save is to be
+// refused: after a day of this. Whether central answers others is asked once per push,
+// not for each of the hundreds of saves it may fail on, but always anew before a save is
+// refused: an outage can have begun since. At worst it counts an hour of that outage.
+func (w *Worker) failsOn(ctx context.Context, e *store.OutboxEntry, why string) (others, refuse bool, err error) {
+	asked := !w.answersOthers
+	if asked {
+		w.answersOthers = w.centralAnswers(ctx)
+	}
+	failing, err := w.H.Store.NoteUnanswered(e.Seq, why, w.answersOthers)
+	if err != nil {
+		return false, false, err
+	}
+	refuse = w.answersOthers && failing >= failingRefusedAfter
+	if refuse && !asked {
+		w.answersOthers = w.centralAnswers(ctx)
+		refuse = w.answersOthers
+	}
+	return w.answersOthers, refuse, nil
 }
 
 // centralAnswers reports whether central answers a request that needs its database, as
@@ -202,7 +228,7 @@ func (w *Worker) centralAnswers(ctx context.Context) bool {
 	return err == nil || central.Status(err) == http.StatusUnauthorized
 }
 
-// refuseUnanswered refuses what waits in a save central gives no answer.
+// refuseUnanswered refuses what waits in a tracker save central gives no answer.
 func (w *Worker) refuseUnanswered(e *store.OutboxEntry) error {
 	h := w.H
 	var payload tracker.M
@@ -228,7 +254,7 @@ func (w *Worker) pushEntry(ctx context.Context, e *store.OutboxEntry) (pushResul
 	h := w.H
 	var payload tracker.M
 	if err := json.Unmarshal(e.Payload, &payload); err != nil {
-		return pushResult{}, h.Store.FinishOutbox(e.Seq, store.OutboxRejected, "corrupt payload: "+err.Error())
+		return pushResult{}, w.refuseDamaged(e, errUnreadable)
 	}
 	refs, err := h.Store.RefsOf(e.Seq)
 	if err != nil {
@@ -242,14 +268,10 @@ func (w *Worker) pushEntry(ctx context.Context, e *store.OutboxEntry) (pushResul
 	// took already, or that stay refused: what each became is kept with the entry, since
 	// other saves change the hub's copy too (review O-05).
 	items := slices.DeleteFunc(tracker.Flatten(payload), func(it *tracker.Item) bool { return state[it.UID] != store.ObjectWaiting })
-	// Every earlier save that still waits and holds one of these objects, or a parent of
-	// one, goes first: DependsOnSeq names only the latest one when this was made (review
-	// O-11). It is kept, so that the hub knows this save waits too (PendingAuthors).
-	var need []string
-	for _, it := range items {
-		need = append(append(need, it.UID), refusal.Parents(it)...)
-	}
-	if on := h.Store.EarlierPendingSeqFor(e.Seq, need); on > 0 {
+	// Every earlier save that still waits and that these objects go after goes first:
+	// DependsOnSeq names only the latest one when this was made (review O-11). It is
+	// kept, so that the hub knows this save waits too (PendingAuthors).
+	if on := h.GoesAfter(items, e.Seq); on > 0 {
 		return pushResult{}, h.Store.DependOn(e.Seq, on)
 	}
 	// Objects whose parent was rejected are blocked, not sent (spec 11.1 step 4).
@@ -296,7 +318,7 @@ func (w *Worker) pushEntry(ctx context.Context, e *store.OutboxEntry) (pushResul
 		}
 		return pushResult{}, finish(tracker.NoLoginMessage)
 	}
-	body, _ := json.Marshal(flat(send))
+	body, _ := json.Marshal(tracker.Flat(send))
 	auth, err := h.UpstreamAuth(e.UserID)
 	if err != nil {
 		h.Store.SetNeedsLogin(e.UserID, true)
@@ -309,8 +331,9 @@ func (w *Worker) pushEntry(ctx context.Context, e *store.OutboxEntry) (pushResul
 		path += "&" + e.Params
 	}
 	resp, err := h.Central.Do(ctx, "POST", path, body, auth, nil)
+	refuse := func() error { return w.refuseUnanswered(e) }
 	if err != nil {
-		return w.noAnswer(ctx, e, err.Error(), err)
+		return w.noAnswer(ctx, e, err.Error(), err, refuse)
 	}
 	w.pushAnswered = true
 	rb, rerr := io.ReadAll(resp.Body)
@@ -328,9 +351,9 @@ func (w *Worker) pushEntry(ctx context.Context, e *store.OutboxEntry) (pushResul
 		return pushResult{userBlocked: true}, nil
 	case rerr != nil:
 		// Central may have imported it: the resend updates.
-		return w.noAnswer(ctx, e, fmt.Sprintf("central returned %d, cut off: %v", resp.StatusCode, rerr), nil)
+		return w.noAnswer(ctx, e, fmt.Sprintf("central returned %d, cut off: %v", resp.StatusCode, rerr), nil, refuse)
 	case resp.StatusCode > 500 || resp.StatusCode == http.StatusRequestTimeout:
-		return w.noAnswer(ctx, e, fmt.Sprintf("central returned %d", resp.StatusCode), nil)
+		return w.noAnswer(ctx, e, fmt.Sprintf("central returned %d", resp.StatusCode), nil, refuse)
 	case onTheWay(resp.StatusCode):
 		h.Store.NoteAttempt(e.Seq, fmt.Sprintf("central returned %d", resp.StatusCode))
 		return pushResult{stop: true}, nil
@@ -351,12 +374,11 @@ func (w *Worker) pushEntry(ctx context.Context, e *store.OutboxEntry) (pushResul
 		// it does not hold up the saves after it for ever, and a manager sees why. As in
 		// noAnswer, only time in which central answers other requests counts: a central
 		// without its database may answer 500 to everything.
-		others := w.centralAnswers(ctx)
-		failing, err := h.Store.NoteUnanswered(e.Seq, perr.Error(), others)
+		others, refuse, err := w.failsOn(ctx, e, perr.Error())
 		if err != nil {
 			return pushResult{}, err
 		}
-		if !others || failing < failingRefusedAfter {
+		if !refuse {
 			return pushResult{stop: !failed || !others, answered: failed}, nil
 		}
 		msg := (&central.HTTPError{Status: resp.StatusCode, Body: rb}).Error()
@@ -411,16 +433,6 @@ func (w *Worker) authorGone(userID int64) bool {
 // redirect (not followed), a timeout or a rate limit. Try again next cycle.
 func onTheWay(status int) bool {
 	return status/100 == 3 || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests
-}
-
-func flat(items []*tracker.Item) tracker.M {
-	out := tracker.M{"trackedEntities": []any{}, "enrollments": []any{}, "events": []any{}, "relationships": []any{}}
-	for _, it := range items {
-		key := map[string]string{store.KindTrackedEntity: "trackedEntities", store.KindEnrollment: "enrollments",
-			store.KindEvent: "events", store.KindRelationship: "relationships"}[it.Kind]
-		out[key] = append(out[key].([]any), it.Data)
-	}
-	return out
 }
 
 // --- issues (spec 11.2) -----------------------------------------------------------

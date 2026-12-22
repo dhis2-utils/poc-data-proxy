@@ -14,6 +14,8 @@ func TestClosedBy(t *testing.T) {
 		{[]string{"E1302", "E1114"}, ClosedByNobody},
 		{[]string{"E1000"}, ClosedOnCentral},
 		{[]string{"NO_LOGIN"}, ClosedOnCentral},
+		{[]string{"NO_ANSWER"}, ClosedByManager},
+		{[]string{"DAMAGED"}, ClosedByManager},
 		{nil, ClosedOnCentral}, // a plain 500
 	} {
 		if got := closedBy(c.codes); got != c.want {

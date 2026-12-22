@@ -285,3 +285,29 @@ func TestFixOfRestoredRefusalCarriesItsValues(t *testing.T) {
 	e.sync()
 	fixNationalID(e, a, "SeedTe00001")
 }
+
+// A restored edit that central refuses is on the hub's list and on central's, and stays
+// there, although a pull has made the hub's copy central's: the save says that it is
+// refused, not the copy (review O-04).
+func TestRestoredEditRefusedStaysListed(t *testing.T) {
+	e, _ := stickEnv(t, false)
+	e.setup()
+	a := e.web("nurse_a")
+	a.login()
+	e.sync()
+	e.app.Stick.Tick(context.Background())
+	id := e.app.Hub.HubID()
+	e.offline()
+	e.central.Seed("OtherTe0099", "OtherEn0099", "Other", "NAT-9090", nil)
+	a.json("POST", postSync, tesOf(personWith("SeedTe00001", "Corrected", "NAT-9090")), 200)
+	e.app.Stick.Tick(context.Background())
+	e.diskDies()
+	e.restoreFromStick(id, "nurse_a", fc.Password)
+	e.web("nurse_a").login()
+	for i := range 3 {
+		e.sync()
+		if n, c := e.app.Hub.Store.CountIssues(), len(issueKeys(e)); n != 1 || c != 1 {
+			t.Errorf("cycle %d: %d refusals on the hub, %d on central, want 1 on each", i, n, c)
+		}
+	}
+}

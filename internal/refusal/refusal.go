@@ -11,7 +11,9 @@ import (
 	"cmp"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -393,17 +395,66 @@ func (r *Refusals) Accepted(seq int64, it *tracker.Item) error {
 	return r.s.AcceptObject(seq, it.UID, covered)
 }
 
-// ValuesOf are the fields the refused saves of the object uid hold, a later save's over
-// an earlier's: for completing the author's fix. The hub's copy may be central's instead
-// (a refusal superseded and refused again, a save restored from the USB stick). A save
-// that cannot be read is left out: nothing covers it, so it stays open.
-func (r *Refusals) ValuesOf(uid string) (tracker.M, error) {
-	_, refused, err := r.s.SavesOf(uid)
+// ValuesOf are the refused values that complete the fix of o by user, a later save's over
+// an earlier's: all of the save refused last, if it is the user's, and of the others those
+// the hub's copy still shows. The copy can be central's instead (a refusal superseded and
+// refused again, a save restored from the USB stick). A value of an earlier refused save
+// that it no longer shows was replaced since, mostly by a colleague: the fix does not put
+// it back, nor cover it, so that refusal stays open for a hub manager. The same goes for a
+// value that a later save still waits to send: the fix would go after that one. So does one
+// of a save that cannot be read.
+func (r *Refusals) ValuesOf(o *tracker.Obj, user int64) (tracker.M, error) {
+	_, refused, err := r.s.SavesOf(o.UID)
+	if err != nil {
+		return nil, err
+	}
+	last, author, err := r.s.LastRefusal(o.UID)
+	if err != nil {
+		return nil, err
+	}
+	person := o.UID
+	if o.Kind == store.KindEnrollment {
+		person = o.TE // whose attributes a save may hold under the enrollment
+	}
+	var waiting []int64
+	for _, uid := range []string{o.UID, person} {
+		seqs, err := r.s.EarlierPendingSeqsFor(store.SavedOnline, uid)
+		if err != nil {
+			return nil, err
+		}
+		waiting = append(waiting, seqs...)
+	}
 	var values tracker.M
 	for _, seq := range refused {
-		values = tracker.Merge(values, r.sent(seq, uid))
+		v := r.sent(seq, o.UID)
+		if seq != last || author != user {
+			v = shownOf(v, r.ix.Full(o))
+		}
+		for _, w := range waiting {
+			if w > seq {
+				v = Without(Without(v, r.sent(w, o.UID)), tracker.M{"attributes": r.sent(w, person)["attributes"]})
+			}
+		}
+		values = tracker.Merge(values, v)
 	}
-	return values, err
+	return values, nil
+}
+
+// WithoutRefused is the hub's copy full of the object uid without the fields any refused
+// save of it holds: what is central's in it. nil when that cannot be read.
+func (r *Refusals) WithoutRefused(uid string, full tracker.M) tracker.M {
+	_, refused, err := r.s.SavesOf(uid)
+	if err != nil {
+		return nil
+	}
+	for _, seq := range refused {
+		save := r.sent(seq, uid)
+		if save == nil {
+			return nil
+		}
+		full = Without(full, save)
+	}
+	return full
 }
 
 // sent is what the entry seq holds for the object uid, nil when it cannot be read.
@@ -424,7 +475,7 @@ func (r *Refusals) sent(seq int64, uid string) tracker.M {
 // object. An entry that cannot be read is not covered.
 func (r *Refusals) covers(it *tracker.Item, seq int64) bool {
 	old := r.sent(seq, it.UID)
-	return old != nil && coversFields(it.Data, old)
+	return old != nil && !Enters(Without(old, it.Data))
 }
 
 // notEntered are the fields of a payload that name the record or say when and by whom
@@ -433,30 +484,72 @@ var notEntered = []string{"trackedEntity", "trackedEntityType", "enrollment", "e
 	"orgUnit", "programOwners", "createdAt", "createdAtClient", "createdBy", "updatedAt", "updatedAtClient", "updatedBy", "storedBy",
 	"deleted"}
 
-// coversFields reports whether save holds every field old does: each attribute, data
-// value and note by its identifier, any other field by its name, whatever the value.
-func coversFields(save, old tracker.M) bool {
-	for k, v := range old {
-		key, isList := map[string]string{"attributes": "attribute", "dataValues": "dataElement", "notes": "note"}[k]
+// listKeys are the lists of a payload whose items are fields of their own, with what
+// identifies one.
+var listKeys = map[string]string{"attributes": "attribute", "dataValues": "dataElement", "notes": "note"}
+
+// Without is m without the fields save holds, whatever their values: each attribute, data
+// value and note by its identifier, any other field by its name. What names the record
+// stays (notEntered).
+func Without(m, save tracker.M) tracker.M {
+	out := maps.Clone(m)
+	for k, v := range save {
+		key, isList := listKeys[k]
 		switch {
-		case v == nil || slices.Contains(notEntered, k):
-		case isList:
+		case slices.Contains(notEntered, k):
+		case !isList:
+			delete(out, k)
+		case out[k] != nil:
 			has := map[string]bool{}
-			for _, x := range asList(save[k]) {
+			for _, x := range asList(v) {
 				has[tracker.Str(x, key)] = true
 			}
-			for _, x := range asList(v) {
+			left := []any{}
+			for _, x := range asList(out[k]) {
 				if id := tracker.Str(x, key); id == "" || !has[id] {
-					return false
+					left = append(left, x)
 				}
 			}
-		default:
-			if _, ok := save[k]; !ok {
-				return false
-			}
+			out[k] = left
 		}
 	}
-	return true
+	return out
+}
+
+// Enters reports whether m holds anything a user entered.
+func Enters(m tracker.M) bool {
+	for k, v := range m {
+		if _, isList := listKeys[k]; v != nil && !slices.Contains(notEntered, k) && (!isList || len(asList(v)) > 0) {
+			return true
+		}
+	}
+	return false
+}
+
+// shownOf are the fields of save that have the same value in shown.
+func shownOf(save, shown tracker.M) tracker.M {
+	out := tracker.M{}
+	for k, v := range save {
+		key, isList := listKeys[k]
+		if !isList {
+			if reflect.DeepEqual(v, shown[k]) {
+				out[k] = v
+			}
+			continue
+		}
+		var same []any
+		for _, x := range asList(v) {
+			if slices.ContainsFunc(asList(shown[k]), func(s tracker.M) bool {
+				return s[key] == x[key] && fmt.Sprint(s["value"]) == fmt.Sprint(x["value"])
+			}) {
+				same = append(same, x)
+			}
+		}
+		if len(same) > 0 {
+			out[k] = same
+		}
+	}
+	return out
 }
 
 func asList(v any) []tracker.M {
