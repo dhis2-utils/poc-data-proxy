@@ -1,6 +1,6 @@
 # Resolving duplicates and double edits: which screen, and where
 
-Exploration of 22 December 2026, for review. Nothing here is built. The clickable prototype is [2026-12-22-conflict-resolution-prototype.html](2026-12-22-conflict-resolution-prototype.html): open the file in a browser. It has made-up data and sends nothing.
+Exploration of 22 December 2026, decided by Olav the same day ("Decided", below). Nothing here is built. The clickable prototype is [2026-12-22-conflict-resolution-prototype.html](2026-12-22-conflict-resolution-prototype.html): open the file in a browser. It has made-up data and sends nothing.
 
 ## The question
 
@@ -63,6 +63,11 @@ The decisions of 4 and 17 November stand: do not hold such saves, count them, an
 
 Recommended: A. If duplicates on central are out of scope for good, B is cheaper.
 
+"Opened through the hub" means an ordinary DHIS2 web app, installed on central in App Management like any other. Staff open it at the hub's address, as they open Capture, and the hub passes on and keeps its files. Two things differ from other apps:
+
+- For the refused changes it calls the hub's own endpoints ("What the hub would need"), because those values exist only on the hub. Opened at central's address, the app finds no hub and shows only what concerns central.
+- Staff need access to the app in their user role, as for any app.
+
 Neither Capture app can show a refusal, so staff must be told somewhere else. The hub could show "2 records need you" right after login.
 
 ## Which layout
@@ -100,13 +105,14 @@ To test before building: what a tablet does when a visit it holds under one pers
 3. Ask the DHIS2 tracker team for two changes to the merge: accept two enrollments in the same programme, and refuse to delete visits that were not named.
 4. Pairs on central, in the same app, after the answer to 3.
 
-## To decide
+## Decided (Olav, 22 December)
 
-1. **Where**: a DHIS2 app (A) or the hub's page (B)? Recommended: A.
-2. **Layout**: recommended: side by side.
-3. **Who may resolve**: only the author, or any colleague at the facility who can open the record? Recommended: any colleague, with the change sent in their own name, since authors go on leave. Today refused values are shown to their author only.
-4. **Details of a person another facility registered**: may staff change the name or phone while resolving? DHIS2 allows it. Recommended: yes, with central's value preselected.
-5. **Taking over the care**: offer it on this screen? Recommended: yes, never preselected.
+1. **Where**: a DHIS2 app, installed on central and opened through the hub (A).
+2. **Layout**: side by side. Show it to three to five nurses before building.
+3. **Who may resolve**: any colleague at the facility who can open the record. The change is sent in their own name. Today refused values are shown to their author only, so this widens who sees them.
+4. **Details of a person another facility registered**: staff may change them while resolving, with central's value preselected.
+5. **Taking over the care**: offered on the screen, never preselected.
+6. **Order**: as in "Proposed order".
 
 ## What was tested
 
