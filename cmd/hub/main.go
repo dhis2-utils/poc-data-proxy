@@ -143,10 +143,8 @@ func serveCtx(ctx context.Context, cfgPath string) error {
 	}
 	a.SetRestart(restartFunc(shutdown, a.Close, os.Executable, upgrade.Reexec, os.Exit))
 	defer a.Close()
-	if dk := upgrade.HandedOverDK(); dk != nil {
-		if err := a.Hub.Unlock(dk); err != nil {
-			slog.Error("unlock with handed-over key", "err", err)
-		}
+	if err := a.Resume(upgrade.HandedOverDK()); err != nil {
+		return err
 	}
 	// No WriteTimeout: app downloads over weak facility Wi-Fi can take minutes.
 	// MaxHeaderBytes: Go's default of 1 MB per request lets anyone hold a lot of

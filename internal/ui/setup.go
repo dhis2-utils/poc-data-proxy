@@ -56,6 +56,7 @@ type setupMe struct {
 	Username          string    `json:"username"`
 	UserGroups        []idOnly  `json:"userGroups"`
 	OrganisationUnits []orgUnit `json:"organisationUnits"`
+	Authorities       []string  `json:"authorities"`
 }
 
 type idOnly struct {
@@ -287,8 +288,6 @@ func (u *UI) checkServer(ctx context.Context, raw string) (*checkedServer, error
 	return sv, nil
 }
 
-// setupForm is the data for the first setup page. The URL shown comes only from the
-// image, never from an earlier submission, which a cross-site post could have made.
 // checkCode checks the setup code from src where set-up needs one, throttled.
 func (u *UI) checkCode(src, code string) error {
 	if !needToken(u.H) {
@@ -302,6 +301,8 @@ func (u *UI) checkCode(src, code string) error {
 	return err
 }
 
+// setupForm is the data for the first setup page. The URL shown comes only from the
+// image, never from an earlier submission, which a cross-site post could have made.
 func (u *UI) setupForm(p *pendingSetup) map[string]any {
 	h := u.H
 	var restores []stick.Candidate
@@ -343,12 +344,17 @@ func (u *UI) setupLogin(ctx context.Context, centralURL, username, password stri
 	}
 	auth := central.Auth{Username: username, Password: password}
 	me := &setupMe{}
-	err = h.Central.JSON(ctx, "GET", central.Q("/api/me", "fields", "id,username,userGroups[id],organisationUnits[id,name,code,level,path]"), nil, auth, me)
+	err = h.Central.JSON(ctx, "GET", central.Q("/api/me", "fields", "id,username,authorities,userGroups[id],organisationUnits[id,name,code,level,path]"), nil, auth, me)
 	if err != nil {
 		if central.Status(err) == 401 {
 			return nil, errors.New("wrong username or password")
 		}
 		return nil, err
+	}
+	if (&core.Me{Authorities: me.Authorities}).ManagesUsers() {
+		// Such an account gets no key slot (auth.registerOnline): the hub would be active
+		// with nobody to unlock it after a restart (review O-21).
+		return nil, errors.New("this account can manage users on central, so the hub keeps no key for it; set the hub up with another account from the hub owners group")
 	}
 	version, err := h.RefreshServerVersion(ctx, auth)
 	if err != nil {
@@ -362,7 +368,10 @@ func (u *UI) setupLogin(ctx context.Context, centralURL, username, password stri
 	if err := h.OwnersNamed(ctx, auth); err != nil {
 		return nil, err
 	}
-	p = &pendingSetup{Nonce: core.NewUID(), CentralURL: centralURL, Username: username, Password: password, Me: me,
+	p = &pendingSetup{Nonce: core.NewUID(), CentralURL: centralURL,
+		// As central has it: typed with a blank after it, the key slot would be another
+		// user's than the one who logs in after a restart.
+		Username: cmp.Or(me.Username, username), Password: password, Me: me,
 		Version: version, Expires: time.Now().Add(5 * time.Minute)} // holds the password
 	// The hub serves the org unit it is set up for: the user's only one, or the one
 	// they choose among theirs, at whatever level. A ward or a community can be a place
@@ -458,10 +467,12 @@ func (u *UI) completeSetup(ctx context.Context, p *pendingSetup) (_ *core.Sessio
 	if err != nil {
 		return nil, err
 	}
-	if err := h.Store.SetDK(dk); err != nil {
+	if err := h.Store.SetNewDK(dk); err != nil {
 		return nil, err
 	}
-	h.Store.SetMeta(core.MetaCentralURL, p.CentralURL)
+	if err := h.Store.SetMeta(core.MetaCentralURL, p.CentralURL); err != nil {
+		return nil, err
+	}
 	cat, err := h.FetchCatalog(ctx, hubAuth, p.Facility.ID)
 	if err != nil {
 		return nil, fmt.Errorf("reading programs: %w", err)
@@ -480,7 +491,9 @@ func (u *UI) completeSetup(ctx context.Context, p *pendingSetup) (_ *core.Sessio
 	if err := h.SaveRuntime(rt); err != nil {
 		return nil, err
 	}
-	h.Store.SetMeta(core.MetaPublicKey, base64.StdEncoding.EncodeToString(pub))
+	if err := h.Store.SetMeta(core.MetaPublicKey, base64.StdEncoding.EncodeToString(pub)); err != nil {
+		return nil, err
+	}
 
 	// A replacement is allowed at any time (docs/DEPLOYMENT.md): patient data is not at
 	// stake, since a new hub gets data only through each user's own login. It is
@@ -497,7 +510,14 @@ func (u *UI) completeSetup(ctx context.Context, p *pendingSetup) (_ *core.Sessio
 	if err := h.Central.JSON(ctx, "PUT", core.RegistryPath(h.HubID()), reg, hubAuth, nil); err != nil {
 		return nil, fmt.Errorf("registering hub: %w", err)
 	}
-	h.Store.SetMeta(core.MetaMode, core.ModeActive)
+	// The set-up user's key slot before the hub is active: a power cut or a failed login
+	// just after left a hub nobody could unlock (review O-21).
+	if _, err := u.Auth.EnsureKeySlot(ctx, p.Username, p.Me.ID, p.Password); err != nil {
+		return nil, fmt.Errorf("storing the set-up user's key: %w", err)
+	}
+	if err := h.Store.SetMeta(core.MetaMode, core.ModeActive); err != nil {
+		return nil, err
+	}
 	committed = true
 	for _, o := range p.Others {
 		o.Value["status"] = "retired"
@@ -516,13 +536,4 @@ func (u *UI) completeSetup(ctx context.Context, p *pendingSetup) (_ *core.Sessio
 	}
 	h.TriggerSync() // first full pull (spec 6.2 step 9)
 	return sess, nil
-}
-
-func firstNonEmpty(ss ...string) string {
-	for _, s := range ss {
-		if s != "" {
-			return s
-		}
-	}
-	return ""
 }

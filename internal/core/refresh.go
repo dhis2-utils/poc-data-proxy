@@ -356,9 +356,13 @@ func (h *Hub) CreatePAT(ctx context.Context, with central.Auth, exp time.Time) (
 		return "", "", err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(resp.Body)
 	if resp.StatusCode/100 != 2 {
-		return "", "", &central.HTTPError{Status: resp.StatusCode, Body: b}
+		return "", "", &central.HTTPError{Status: resp.StatusCode, Body: b} // the status counts, its body cut or not
+	}
+	if err != nil {
+		h.Central.Failed(ctx, err)
+		return "", "", fmt.Errorf("%w: %v", central.ErrNetwork, err)
 	}
 	if uid, key, err = api.PATResponse(b); err == nil {
 		h.shareWithManagers(ctx, central.Auth{PAT: key}, uid)

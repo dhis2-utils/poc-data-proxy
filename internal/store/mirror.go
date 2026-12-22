@@ -131,7 +131,8 @@ func (s *Store) RestoreOutbox(entries []*RawOutbox, objects []*Object) (int, err
 
 // CopyKeysTo writes a consistent copy of the key file (key slots, identity, settings)
 // to dst. Slots bound to the device key are replaced by their copies with the password
-// alone, so the copy restores onto new hardware (internal/devkey).
+// alone, so the copy restores onto new hardware (internal/devkey). A slot the key file no
+// longer has stays away: pruning left its copy behind in earlier releases.
 func (s *Store) CopyKeysTo(dst string) error {
 	os.Remove(dst)
 	if _, err := s.Keys.Exec(`VACUUM INTO ?`, dst); err != nil {
@@ -161,7 +162,7 @@ func (s *Store) CopyKeysTo(dst string) error {
 	}
 	defer db.Close()
 	for _, sl := range slots {
-		if _, err := db.Exec(`UPDATE key_slots SET wrapped_dk = ? WHERE id = ?`, sl.b, sl.id); err != nil {
+		if _, err := db.Exec(`UPDATE key_slots SET wrapped_dk = ? WHERE id = ? AND length(wrapped_dk) > 0`, sl.b, sl.id); err != nil {
 			return err
 		}
 	}

@@ -202,6 +202,33 @@ func New(cfg config.Config, version string, healthFail bool, shutdown func()) (*
 	return a2, nil
 }
 
+// Resume opens the store with the data key an upgrade handed over (nil: none), before
+// the hub serves. A hub that is active, still locked and without any key slot (set up
+// by a user administrator on an earlier release) can be unlocked by nobody: it goes back
+// to setup mode (review O-21). With the key handed over it is open and works, and the
+// next staff member to log in gets a slot, so it stays active.
+func (a *App) Resume(dk []byte) error {
+	h := a.Hub
+	if dk != nil {
+		if err := h.Unlock(dk); err != nil {
+			slog.Error("unlock with handed-over key", "err", err)
+		}
+	}
+	if h.Unlocked() || h.Mode() != core.ModeActive {
+		return nil
+	}
+	if slots, err := h.Store.HasSlots(); err != nil {
+		return fmt.Errorf("reading the hub's key slots: %w", err)
+	} else if slots {
+		return nil
+	}
+	slog.Warn("the hub is active but no key slot opens its store: back to setup mode")
+	if err := h.Store.SetMeta(core.MetaMode, core.ModeSetup); err != nil {
+		return err
+	}
+	return ui.EnsureSetupToken(h)
+}
+
 // SetRestart sets how the hub restarts itself after staging a restore from the USB
 // stick (main: replace the process). Without it, as in tests, it only stops serving.
 func (a *App) SetRestart(fn func()) { a.ui.Restart = fn }

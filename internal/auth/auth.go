@@ -7,7 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/dhis2/facility-hub/internal/devkey"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -18,6 +18,7 @@ import (
 	"github.com/dhis2/facility-hub/internal/central"
 	"github.com/dhis2/facility-hub/internal/compat"
 	"github.com/dhis2/facility-hub/internal/core"
+	"github.com/dhis2/facility-hub/internal/devkey"
 	"github.com/dhis2/facility-hub/internal/hubcrypto"
 	"github.com/dhis2/facility-hub/internal/store"
 )
@@ -57,11 +58,11 @@ type LoginRequest struct {
 
 // LoginWeb handles the login app's JSON login from src (the client address). It
 // returns the session and central's (or the hub's) answer body for the client.
-func (a *Auth) LoginWeb(ctx context.Context, src string, req LoginRequest, rawBody []byte) (*core.Session, any, *Failure) {
+func (a *Auth) LoginWeb(ctx context.Context, src string, req LoginRequest) (*core.Session, any, *Failure) {
 	if f := a.Begin(src, req.Username); f != nil {
 		return nil, nil, f
 	}
-	sess, body, f := a.loginWeb(ctx, req, rawBody)
+	sess, body, f := a.loginWeb(ctx, req)
 	a.end(src, req.Username, f)
 	return sess, body, f
 }
@@ -87,12 +88,33 @@ func (a *Auth) end(src, user string, f *Failure) {
 	a.thr.end(src, user, f != nil && f.Status == http.StatusUnauthorized, f == nil)
 }
 
-func (a *Auth) loginWeb(ctx context.Context, req LoginRequest, rawBody []byte) (*core.Session, any, *Failure) {
+// ask sends a request to central and reads the whole answer. One cut off half-way
+// counts as central not answering, so that it is never taken for a whole one (review
+// O-10). Any status but 200 is central's verdict whatever follows: with a refusal
+// dropped for its cut body, a disabled user was logged in offline.
+func (a *Auth) ask(ctx context.Context, method, path string, body []byte, with central.Auth) (*http.Response, []byte, error) {
+	resp, err := a.H.Central.Do(ctx, method, path, body, with, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil && resp.StatusCode == http.StatusOK {
+		a.H.Central.Failed(ctx, err)
+		return nil, nil, fmt.Errorf("%w: %v", central.ErrNetwork, err)
+	}
+	return resp, b, nil
+}
+
+func (a *Auth) loginWeb(ctx context.Context, req LoginRequest) (*core.Session, any, *Failure) {
 	if a.H.Online() {
-		resp, err := a.H.Central.Do(ctx, "POST", "/api/auth/login", rawBody, central.Auth{}, http.Header{"Content-Type": {"application/json"}})
+		// The body is made from what the hub read, never the client's own: Go matches
+		// field names whatever their case and DHIS2 does not, so a body with "username"
+		// and "Username" named one user to central and another to the hub, and a staff
+		// member took over a colleague's account with their own password (review O-01).
+		body, _ := json.Marshal(req)
+		resp, b, err := a.ask(ctx, "POST", "/api/auth/login", body, central.Auth{})
 		if err == nil {
-			defer resp.Body.Close()
-			b, _ := io.ReadAll(resp.Body)
 			var body struct {
 				LoginStatus string `json:"loginStatus"`
 				RedirectURL string `json:"redirectUrl"`
@@ -111,7 +133,10 @@ func (a *Auth) loginWeb(ctx context.Context, req LoginRequest, rawBody []byte) (
 				return nil, nil, &Failure{Status: resp.StatusCode, Raw: b}
 			}
 			cookie := centralCookie(resp)
-			sess := a.registerOnline(ctx, req.Username, req.Password, central.Auth{Cookie: cookie})
+			sess, f := a.registerOnline(ctx, req.Username, req.Password, central.Auth{Cookie: cookie})
+			if f != nil {
+				return nil, nil, f
+			}
 			if a.AfterWebLogin != nil {
 				a.AfterWebLogin(sess)
 			}
@@ -121,7 +146,7 @@ func (a *Auth) loginWeb(ctx context.Context, req LoginRequest, rawBody []byte) (
 			return nil, nil, &Failure{Status: 502, Body: a.api().WebMessage(502, err.Error(), "")}
 		}
 	}
-	sess, f := a.loginOffline(req.Username, req.Password)
+	sess, f := a.loginOffline(ctx, req.Username, req.Password)
 	if f != nil {
 		return nil, nil, f
 	}
@@ -154,10 +179,8 @@ func (a *Auth) loginBasic(ctx context.Context, src, username, password string) (
 	}
 	if a.H.Online() {
 		auth := central.Auth{Username: username, Password: password}
-		resp, err := a.H.Central.Do(ctx, "GET", "/api/me?fields=id", nil, auth, nil)
+		resp, b, err := a.ask(ctx, "GET", "/api/me?fields=id", nil, auth)
 		if err == nil {
-			b, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
 			if resp.StatusCode != http.StatusOK {
 				if resp.StatusCode == http.StatusUnauthorized && a.wasGood(cached, username, password) {
 					// Central refused a password that worked before: the account was
@@ -177,7 +200,10 @@ func (a *Auth) loginBasic(ctx context.Context, src, username, password string) (
 				a.H.Sessions.Verified(cached)
 				return cached, nil
 			}
-			sess := a.registerOnline(ctx, username, password, auth)
+			sess, f := a.registerOnline(ctx, username, password, auth)
+			if f != nil {
+				return nil, f
+			}
 			if sess.UserID != 0 || a.H.Unlocked() {
 				// A pass-through session made while the store is locked is not cached:
 				// the device would keep it for up to 12 hours, and the user would never
@@ -193,7 +219,7 @@ func (a *Auth) loginBasic(ctx context.Context, src, username, password string) (
 			return cached, nil // central went away mid-check; the credential was good
 		}
 	}
-	sess, f := a.loginOffline(username, password)
+	sess, f := a.loginOffline(ctx, username, password)
 	if f == nil {
 		a.H.Sessions.SetBasic(username, password, src, sess)
 	}
@@ -217,18 +243,24 @@ func (a *Auth) wasGood(cached *core.Session, username, password string) bool {
 
 // registerOnline runs steps 2-5 of online login after central accepted the password.
 // Failures here never fail the login: the user can still work through the hub online.
-func (a *Auth) registerOnline(ctx context.Context, username, password string, with central.Auth) *core.Session {
+// Only central naming another user than the one who logged in does.
+func (a *Auth) registerOnline(ctx context.Context, username, password string, with central.Auth) (*core.Session, *Failure) {
 	h := a.H
 	me, err := h.FetchMe(ctx, with)
 	if err != nil {
 		slog.Warn("login: /api/me failed", "user", username, "err", err)
-		return h.Sessions.New(0, username, with)
+		return h.Sessions.New(0, username, with), nil
+	}
+	if !sameUser(username, me.Username) {
+		slog.Error("login refused: central says another user logged in", "user", username, "central", me.Username)
+		return nil, &Failure{Status: http.StatusUnauthorized, Body: a.api().WebMessage(http.StatusUnauthorized,
+			"central logged in another user than the one named", "")}
 	}
 	if path := h.FacilityPath(); path != "" && !me.Belongs(path) {
 		// Only facility staff get a key slot and a stored token. Anyone
 		// else is passed through to central, as when the store is locked (REVIEW-2 F5).
 		slog.Info("login: user is not facility staff; pass-through only", "user", username)
-		return h.Sessions.New(0, username, with)
+		return h.Sessions.New(0, username, with), nil
 	}
 	if me.ManagesUsers() {
 		// Nor do accounts that can manage users on central: one password and the disk
@@ -236,15 +268,26 @@ func (a *Auth) registerOnline(ctx context.Context, username, password string, wi
 		// Without a token their offline saves could never be sent, so no slot either.
 		slog.Info("login: user can manage users on central; pass-through only", "user", username)
 		if u, _ := h.Store.UserByName(username); u != nil {
+			if !h.Unlocked() {
+				// Theirs may be the last key that opens the hub (DropUserToken): with
+				// it open, colleagues can log in and get their own.
+				if dk, _, err := hubcrypto.UnwrapSlot(u.WrappedDK, password, u.KEKSalt, devkey.Key()); err == nil {
+					if err := h.Unlock(dk); err != nil {
+						slog.Warn("login: unlock", "user", username, "err", err)
+					} else if fresh, _ := h.Store.UserByID(u.ID); fresh != nil {
+						u = fresh // with their token, readable now
+					}
+				}
+			}
 			h.DropUserToken(ctx, u, with)
 		}
-		return h.Sessions.New(0, username, with)
+		return h.Sessions.New(0, username, with), nil
 	}
 	known, _ := h.Store.UserByName(username)
-	userID, err := a.ensureKeySlot(username, me.ID, password)
+	userID, err := a.EnsureKeySlot(ctx, username, me.ID, password)
 	if err != nil {
 		slog.Warn("login: user not registered on hub", "user", username, "err", err)
-		return h.Sessions.New(0, username, with)
+		return h.Sessions.New(0, username, with), nil
 	}
 	if known == nil {
 		// Their first pull now: until it runs the hub has nothing of theirs offline,
@@ -266,7 +309,14 @@ func (a *Auth) registerOnline(ctx context.Context, username, password string, wi
 	a.storeMe(ctx, userID)
 	h.Store.TouchLogin(userID)
 	slog.Info("online login", "user", username)
-	return h.Sessions.New(userID, username, with)
+	return h.Sessions.New(userID, username, with), nil
+}
+
+// sameUser reports whether the username central gives is the one that was typed. DHIS2
+// tells upper from lower case, and drops blanks around a typed username unless a user
+// has exactly that name (UserService.resolveTypedUsername, 2.42 and 2.43).
+func sameUser(typed, central string) bool {
+	return central != "" && (central == typed || central == strings.TrimSpace(typed))
 }
 
 // MeCacheKey is where the user's full /api/me is kept; offline, /api/me with any
@@ -278,12 +328,10 @@ func (a *Auth) storeMe(ctx context.Context, userID int64) {
 	if err != nil {
 		return
 	}
-	resp, err := a.H.Central.Do(ctx, "GET", "/api/me", nil, auth, nil)
+	resp, b, err := a.ask(ctx, "GET", "/api/me", nil, auth)
 	if err != nil {
-		return
+		return // the copy from an earlier login stays
 	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode == http.StatusOK {
 		a.H.Store.PutCache(userID, "GET", MeCacheKey, &store.CachedResponse{Status: 200,
 			Header: http.Header{"Content-Type": {"application/json;charset=UTF-8"}}, Body: b})
@@ -292,10 +340,10 @@ func (a *Auth) storeMe(ctx context.Context, userID int64) {
 
 var errLockedNewUser = errors.New("store is locked and this user has no key slot; a known user must log in first")
 
-// ensureKeySlot makes sure the user has a key slot that opens with this password,
+// EnsureKeySlot makes sure the user has a key slot that opens with this password,
 // unlocking the store if needed (spec 7.1 steps 3-4, spec 9.1). The slot is the only
 // password verifier the hub keeps.
-func (a *Auth) ensureKeySlot(username, userUID, password string) (int64, error) {
+func (a *Auth) EnsureKeySlot(ctx context.Context, username, userUID, password string) (int64, error) {
 	h := a.H
 	u, err := h.Store.UserByName(username)
 	if err != nil {
@@ -318,7 +366,7 @@ func (a *Auth) ensureKeySlot(username, userUID, password string) (int64, error) 
 			return 0, err
 		}
 		if u.UserUID != userUID || (!bound && devkey.Key() != nil) {
-			return a.writeSlot(username, userUID, password) // and bind it to the device
+			return a.writeSlot(ctx, username, userUID, password) // and bind it to the device
 		}
 		return u.ID, nil
 	}
@@ -326,7 +374,7 @@ func (a *Auth) ensureKeySlot(username, userUID, password string) (int64, error) 
 		return u.ID, nil
 	}
 	// New user, or password changed (detected at online login): replace the slot.
-	return a.writeSlot(username, userUID, password)
+	return a.writeSlot(ctx, username, userUID, password)
 }
 
 // slotOpens reports whether the user's slot opens with password, bound to the device
@@ -336,10 +384,19 @@ func slotOpens(u *store.User, password string) bool {
 	return err == nil && (bound || devkey.Key() == nil)
 }
 
-func (a *Auth) writeSlot(username, userUID, password string) (int64, error) {
+func (a *Auth) writeSlot(ctx context.Context, username, userUID, password string) (int64, error) {
 	dk, err := a.H.Store.DK()
 	if err != nil {
 		return 0, err
+	}
+	u, err := a.H.Store.UserByName(username)
+	if err != nil {
+		return 0, err
+	}
+	if u != nil && u.UserUID != "" && u.UserUID != userUID {
+		if err := a.H.ForgetAccount(ctx, u); err != nil {
+			return 0, err
+		}
 	}
 	salt, err := hubcrypto.RandomBytes(16)
 	if err != nil {
@@ -356,7 +413,7 @@ func (a *Auth) writeSlot(username, userUID, password string) (int64, error) {
 	return id, a.H.Store.SetStickSlot(id, stick)
 }
 
-func (a *Auth) loginOffline(username, password string) (*core.Session, *Failure) {
+func (a *Auth) loginOffline(ctx context.Context, username, password string) (*core.Session, *Failure) {
 	h := a.H
 	u, err := h.Store.UserByName(username)
 	if err != nil || u == nil {
@@ -383,7 +440,7 @@ func (a *Auth) loginOffline(username, password string) (*core.Session, *Failure)
 	}
 	if !bound && devkey.Key() != nil {
 		if u, err := h.Store.UserByID(u.ID); err == nil {
-			a.writeSlot(username, u.UserUID, password) // bind it to the device
+			a.writeSlot(ctx, username, u.UserUID, password) // bind it to the device
 		}
 	}
 	h.Store.TouchLogin(u.ID)
@@ -416,7 +473,7 @@ func (a *Auth) relative(u string) string {
 // that fails login yields a Failure to send back.
 func (a *Auth) Identify(r *http.Request) (*core.Session, *Failure) {
 	if s := a.H.Sessions.FromCookie(r); s != nil {
-		if !a.mustLogInAgain(s) {
+		if !a.MustLogInAgain(s) {
 			return s, nil
 		}
 		return nil, &Failure{Status: 401, Body: a.api().WebMessage(401, needsOnlineAgain, "")}
@@ -425,10 +482,10 @@ func (a *Auth) Identify(r *http.Request) (*core.Session, *Failure) {
 		ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 		defer cancel()
 		s, f := a.LoginBasic(ctx, Source(r), user, pw)
-		if s != nil && a.mustLogInAgain(s) {
+		if s != nil && a.MustLogInAgain(s) {
 			// Online, a fresh Basic login may clear the flag; offline it refuses.
 			s, f = a.LoginBasic(ctx, Source(r), user, pw)
-			if s != nil && a.mustLogInAgain(s) {
+			if s != nil && a.MustLogInAgain(s) {
 				return nil, &Failure{Status: 401, Body: a.api().WebMessage(401, needsOnlineAgain, "")}
 			}
 		}
@@ -437,10 +494,10 @@ func (a *Auth) Identify(r *http.Request) (*core.Session, *Failure) {
 	return nil, nil
 }
 
-// mustLogInAgain ends a session whose user central has refused since it began (a
+// MustLogInAgain ends a session whose user central has refused since it began (a
 // push or access refresh got 401). Without this a disabled user kept reading and
 // writing through the hub until it restarted (review M4).
-func (a *Auth) mustLogInAgain(s *core.Session) bool {
+func (a *Auth) MustLogInAgain(s *core.Session) bool {
 	if s.UserID == 0 {
 		return false
 	}
@@ -483,7 +540,7 @@ func (a *Auth) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		a.H.WebError(w, 400, "Invalid login request", "")
 		return
 	}
-	sess, body, f := a.LoginWeb(r.Context(), Source(r), req, raw)
+	sess, body, f := a.LoginWeb(r.Context(), Source(r), req)
 	if f != nil {
 		WriteFailure(w, f)
 		return

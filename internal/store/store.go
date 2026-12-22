@@ -482,11 +482,15 @@ func (s *Store) SetDK(k hubcrypto.Key) error {
 		return nil
 	}
 	path := DataPath(s.Path)
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) && s.hasSlots() && !s.NewDataFile {
+	slots, err := s.HasSlots()
+	if err != nil {
+		return fmt.Errorf("reading the key slots: %w", err)
+	}
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) && slots && !s.NewDataFile {
 		return fmt.Errorf("data file %s is missing", path)
 	}
 	db, err := openData(path, k)
-	if _, serr := os.Stat(path); err != nil && serr == nil && !s.hasSlots() {
+	if _, serr := os.Stat(path); err != nil && serr == nil && !slots {
 		// A set-up that stopped before its first key slot left a data file whose key
 		// was only in memory: nothing can open it, and set-up failed on it for ever
 		// (review R-09). It holds nothing that is not on central; start a new one.
@@ -523,10 +527,27 @@ func (s *Store) lock() {
 	}
 }
 
-func (s *Store) hasSlots() bool {
+// HasSlots reports whether any key slot can open the data file (a pruned one is empty).
+func (s *Store) HasSlots() (bool, error) {
 	var n int
-	s.Keys.QueryRow(`SELECT count(*) FROM key_slots`).Scan(&n)
-	return n > 0
+	err := s.Keys.QueryRow(`SELECT count(*) FROM key_slots WHERE length(wrapped_dk) > 0`).Scan(&n)
+	return n > 0, err
+}
+
+// SetNewDK unlocks the store with a new data key, for a set-up. Key slots an earlier
+// set-up left, cut short before the hub was active, wrap another key: with them there,
+// SetDK would keep the old data file and refuse the new key for ever (review O-21).
+func (s *Store) SetNewDK(k hubcrypto.Key) error {
+	if s.Unlocked() {
+		return nil // the same process goes on with the key and the slots it has
+	}
+	if _, err := s.Keys.Exec(`DELETE FROM key_slots`); err != nil {
+		return err
+	}
+	if err := s.checkpointKeys(); err != nil {
+		return err
+	}
+	return s.SetDK(k)
 }
 
 // vacuumKeys rebuilds the key file and checkpoints at once: in WAL mode the
@@ -632,14 +653,25 @@ func (s *Store) SetState(key string, value []byte) error {
 	return err
 }
 
-// Wipe deletes everything (reset hub, spec 6.2): the data file and the key file's
-// rows. The store is locked afterwards.
+// Wipe deletes everything (reset hub, spec 6.2): the key file's rows and the data
+// file. The store is locked afterwards. The rows go first, in one transaction: cut
+// short after them, the hub is one that is not set up, with a data file no key opens,
+// which SetDK replaces. The other way round it was active without its data, and could be
+// neither unlocked nor set up (review O-36).
 func (s *Store) Wipe() error {
 	s.lock()
-	if err := removeData(DataPath(s.Path)); err != nil {
+	tx, err := s.Keys.Begin()
+	if err != nil {
 		return err
 	}
-	if _, err := s.Keys.Exec(`DELETE FROM meta; DELETE FROM key_slots`); err != nil {
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM meta; DELETE FROM key_slots`); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if err := removeData(DataPath(s.Path)); err != nil {
 		return err
 	}
 	if _, err := s.pub.Exec(`DELETE FROM public_cache`); err != nil {

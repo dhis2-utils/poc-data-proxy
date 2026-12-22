@@ -168,6 +168,58 @@ func TestPruneKeySlots(t *testing.T) {
 	}
 }
 
+// A pruned slot does not go back to the USB stick, also one pruned by a release that left
+// its copy for the stick; a kept one does, as the copy with the password alone.
+func TestPrunedKeySlotLeavesTheStick(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.SetDK(mustKey(t)); err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]int64{}
+	for name, last := range map[string]string{"kept": Now(), "gone": "2020-01-01T00:00:00Z", "before": "2020-01-01T00:00:00Z"} {
+		id, err := s.UpsertCredentials(name, "", []byte("salt"), []byte("bound "+name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetStickSlot(id, []byte("stick "+name)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.DB().Exec(`UPDATE users SET last_login_at=? WHERE id=?`, last, id); err != nil {
+			t.Fatal(err)
+		}
+		ids[name] = id
+	}
+	if _, err := s.Keys.Exec(`UPDATE key_slots SET wrapped_dk=NULL, kek_salt=x'' WHERE id=?`, ids["before"]); err != nil {
+		t.Fatal(err)
+	}
+	if pruned, err := s.PruneKeySlots(24*time.Hour, 1); err != nil || len(pruned) != 1 || pruned[0] != "gone" {
+		t.Fatalf("pruned %v %v", pruned, err)
+	}
+	var left int
+	if err := s.DB().QueryRow(`SELECT count(*) FROM users WHERE id=? AND stick_slot IS NOT NULL`, ids["gone"]).Scan(&left); err != nil || left != 0 {
+		t.Errorf("the pruned slot's copy for the stick is still there (%v)", err)
+	}
+	dst := filepath.Join(t.TempDir(), "stick.db")
+	if err := s.CopyKeysTo(dst); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite3", "file:"+dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for name, want := range map[string]string{"kept": "stick kept", "gone": "", "before": ""} {
+		var got []byte
+		if err := db.QueryRow(`SELECT wrapped_dk FROM key_slots WHERE id=?`, ids[name]).Scan(&got); err != nil || string(got) != want {
+			t.Errorf("%s on the stick: %q %v, want %q", name, got, err, want)
+		}
+	}
+}
+
 // The hub records when it first marked a user as needing an online login, so their
 // saves can be refused after a while (sync, loginWait); an online login clears it.
 func TestNeedsLoginSince(t *testing.T) {
