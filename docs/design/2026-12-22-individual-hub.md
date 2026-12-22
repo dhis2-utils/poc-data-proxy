@@ -12,7 +12,7 @@ Terms: a **facility hub** is the hub as it is today. An **individual hub** is th
 | Used at a facility that already has a hub | Not today: setting it up asks to replace the facility hub. A small change fixes that. |
 | Syncing through a facility hub | Feasible, and it keeps a laptop user working when the LAN fails. It worked in trials with about 30 more lines. Making it safe takes much more than that, mostly testing. |
 | Syncing sometimes with a facility hub and sometimes with central | No. In the trial an older edit silently replaced a newer one on central. |
-| Users with two-factor login | Feasible the way Android Capture does it, if the country turns on DHIS2's own OAuth server. |
+| Users with two-factor login | Feasible. At first the hub sends their changes only while they are logged in, which needs nothing on central. Later it can work as Android Capture does, where the country turns on DHIS2's own OAuth server. |
 | One installer with a choice | Feasible, and the smallest part of the work. |
 
 **Plan:** both servers from the start. Each laptop gets one server at set-up, central or its facility's hub, and keeps it. Build syncing with central first, since syncing through a facility hub needs all of it as well. Then add the facility hub as a server, sooner if the pilot shows that LANs fail often.
@@ -165,7 +165,7 @@ Changing from one kind to the other later means setting up again, once everythin
 1. Ask the people who requested it: which app, laptop or tablet, one person or a team, one org unit or several.
 2. Get the certificate and run the facility hub on a real PC, as already planned.
 3. In the facility pilot, record how often the LAN or the router's power fails, and for how long.
-4. Build the individual hub with central as its server. Test it against DHIS2 2.42 and 2.43 and on a real laptop: sleep, changing networks, a week offline.
+4. Build the individual hub with central as its server, with the smaller step for two-factor login. Test it against DHIS2 2.42 and 2.43 and on a real laptop: sleep, changing networks, a week offline.
 5. Pilot it with a few outreach workers.
 6. Add the facility hub as a server, and pilot it where the LAN is known to fail.
 
@@ -177,7 +177,6 @@ Decided on 22 December 2026:
 2. **One PC, not one person.** Anyone assigned to the facility can log in on it, as on a facility hub. It needs no extra code, and saves keep their author.
 3. **Members of a group on central may set one up,** with no code by phone. This may be reconsidered later.
 4. **A TPM is required** for individual hubs, though it stays optional for facility hubs.
-
-Open: is the smaller step for two-factor login enough at first, or is any country about to turn on OAuth on central?
+5. **Two-factor login starts with the smaller step:** the hub sends these users' changes only while they are logged in. OAuth may follow where a country turns it on.
 
 **Until this is built:** do not install today's Windows hub on a laptop for a facility that already has a hub. Set-up offers to replace the facility hub, and accepting retires it.
