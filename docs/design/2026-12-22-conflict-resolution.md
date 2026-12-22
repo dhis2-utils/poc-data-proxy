@@ -108,14 +108,14 @@ To test before building: what a tablet does when a visit it holds under one pers
 ## Decided (Olav, 22 December)
 
 1. **Where**: a DHIS2 app, installed on central and opened through the hub (A).
-2. **Layout**: side by side. Show it to three to five nurses before building.
-3. **Who may resolve**: any colleague at the facility who can open the record. The change is sent in their own name. Today refused values are shown to their author only, so this widens who sees them.
+2. **Layout**: side by side, approved. Three to five nurses try the built app before the pilot.
+3. **Who may resolve**: any colleague at the facility who can open the record. The change is sent in their own name. Offline, a colleague with access to the programme can already open a refused registration in Capture, with its values. Online they get "not found" (tested through a hub, 22 December). So this adds the online case and the list.
 4. **Details of a person another facility registered**: staff may change them while resolving, with central's value preselected.
 5. **Taking over the care**: offered on the screen, never preselected.
-6. **Order**: as in "Proposed order".
+6. **Order**: as in "Proposed order". The detailed plan, which also covers the other sync errors, is [2026-12-22-sync-errors-plan.md](2026-12-22-sync-errors-plan.md).
 
 ## What was tested
 
 On 22 December 2026, on new instances with the synthetic profile, DHIS2 2.42.7.1 and 2.43.3, straight against the API as the profile's users. All cases above gave the same result on both versions. The prototype was clicked through in all three layouts, at desktop and phone width.
 
-Not tested: anything through a hub, Android, eRegisters, programme rules, and entering visits again for a same-programme merge.
+Not tested: Android, eRegisters, and entering visits again for a same-programme merge. What was tested later the same day through a hub, and with programme rules, is in the plan.
