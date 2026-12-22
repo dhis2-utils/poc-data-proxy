@@ -157,10 +157,11 @@ type User struct {
 	StageRead      map[string]bool
 	StageWrite     map[string]bool
 	Disabled       bool
-	SearchOrgUnits []string // defaults to OrgUnits
-	NoProgramMeta  bool     // the program's metadata is not shared with this user
-	NoTETRead      bool     // no data access to the tracked entity type (tests)
-	NoPAT          bool     // this user may not create personal access tokens
+	SearchOrgUnits []string        // defaults to OrgUnits
+	NoProgramMeta  bool            // the program's metadata is not shared with this user
+	NoTETRead      bool            // no data access to the tracked entity type (tests)
+	NoPAT          bool            // this user may not create personal access tokens
+	NoProgram      map[string]bool // tracker programs this user has no data access to
 	// Authorities, when not nil, are the user's (default: Capture's).
 	Authorities      []string
 	DataViewOrgUnits []string // defaults to OrgUnits
@@ -285,6 +286,9 @@ type Central struct {
 	ClockSkew time.Duration
 	// AggFail makes an aggregate path answer this status (tests).
 	AggFail map[string]int
+	// HonourFields makes a single event's read return only the fields asked for, as
+	// DHIS2 does (tests); otherwise the whole event comes back.
+	HonourFields bool
 	// FailImportsOf makes a tracker import whose body holds this UID answer this
 	// status, as when one payload trips a bug or a lock on central (tests).
 	FailImportsOf map[string]int
@@ -888,6 +892,15 @@ func (c *Central) serve(w http.ResponseWriter, r *http.Request) {
 		strings.HasPrefix(p, "/api/tracker/enrollments/")):
 		c.addNote(w, r, u, strings.Split(strings.TrimPrefix(p, "/api/tracker/"), "/")[1])
 	case strings.HasPrefix(p, "/api/tracker/events/") && r.Method == "GET":
+		if f := r.URL.Query().Get("fields"); c.HonourFields && f != "" {
+			rec := httptest.NewRecorder()
+			c.getEvent(rec, u, strings.TrimPrefix(p, "/api/tracker/events/"))
+			var m tracker.M
+			if rec.Code == 200 && json.Unmarshal(rec.Body.Bytes(), &m) == nil {
+				writeJSON(w, 200, tracker.ParseFields(f).Project(m))
+				return
+			}
+		}
 		c.getEvent(w, u, strings.TrimPrefix(p, "/api/tracker/events/"))
 	case p == "/api/tracker/ownership/transfer" && r.Method == "PUT":
 		c.transfer(w, r, u)
@@ -1014,7 +1027,11 @@ func (c *Central) RevokeTokensOf(username string) {
 
 func (c *Central) login(w http.ResponseWriter, r *http.Request) {
 	var req struct{ Username, Password string }
-	json.NewDecoder(r.Body).Decode(&req)
+	// As Jackson in DHIS2 (checked on 2.43.3): keys match case-sensitively, others are ignored.
+	var raw map[string]any
+	json.NewDecoder(r.Body).Decode(&raw)
+	req.Username, _ = raw["username"].(string)
+	req.Password, _ = raw["password"].(string)
 	c.mu.Lock()
 	u := c.Users[req.Username]
 	pw := Password
@@ -1058,7 +1075,7 @@ func (c *Central) programs(w http.ResponseWriter, r *http.Request, u *User) {
 		for i, s := range programStages[id] {
 			stages = append(stages, map[string]any{"id": s, "sortOrder": i + 1, "repeatable": true, "access": dataPerm(u.StageRead[s], u.StageWrite[s])})
 		}
-		return map[string]any{"id": id, "name": programNames[id], "programType": "WITH_REGISTRATION", "access": dataPerm(u.ProgramRead, u.ProgramWrite),
+		return map[string]any{"id": id, "name": programNames[id], "programType": "WITH_REGISTRATION", "access": dataPerm(u.ProgramRead && !u.NoProgram[id], u.ProgramWrite && !u.NoProgram[id]),
 			"onlyEnrollOnce": c.OnlyEnrollOnce, "selectEnrollmentDatesInFuture": c.FutureEnrollmentDates,
 			"selectIncidentDatesInFuture": c.FutureIncidentDates, "trackedEntityType": tetMeta,
 			"programStages": stages, "programTrackedEntityAttributes": attrs}
@@ -1103,7 +1120,7 @@ func (c *Central) listTEs(w http.ResponseWriter, r *http.Request, u *User) {
 	}
 	q := r.URL.Query()
 	byType := q.Get("program") == "" && q.Get("trackedEntityType") == TET // registered here, no enrollments
-	if !byType && (!isTrackerProgram(q.Get("program")) || !u.ProgramRead) {
+	if !byType && (!isTrackerProgram(q.Get("program")) || !u.ProgramRead || u.NoProgram[q.Get("program")]) {
 		webMessage(w, 400, "Program is specified but does not exist", "E1003")
 		return
 	}
@@ -1305,7 +1322,8 @@ func (c *Central) importTracker(w http.ResponseWriter, r *http.Request, u *User)
 				fail("E1000", "User has no write access to OrganisationUnit")
 				continue
 			}
-			for _, a := range it.Data["attributes"].([]any) {
+			attrs, _ := it.Data["attributes"].([]any) // an edit may leave them out
+			for _, a := range attrs {
 				am := a.(tracker.M)
 				if am["attribute"] != AttrNationalI {
 					continue
@@ -1314,7 +1332,8 @@ func (c *Central) importTracker(w http.ResponseWriter, r *http.Request, u *User)
 					if ou == it.UID || c.kinds[ou] != "trackedEntity" {
 						continue
 					}
-					for _, oa := range o["attributes"].([]any) {
+					oattrs, _ := o["attributes"].([]any)
+					for _, oa := range oattrs {
 						if oa.(tracker.M)["attribute"] == AttrNationalI && oa.(tracker.M)["value"] == am["value"] {
 							fail("E1064", fmt.Sprintf("Non-unique attribute value `%v` for attribute `%s`.", am["value"], AttrNationalI))
 						}
