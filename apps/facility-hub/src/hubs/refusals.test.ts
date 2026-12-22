@@ -11,6 +11,7 @@ import {
     partlyReported,
     reachOf,
     refusedGroupsOf,
+    readRetries,
     resend,
     Retry,
     scopeOf,
@@ -276,6 +277,7 @@ describe('resend', () => {
     it('appends to the retries already there', async () => {
         const api = new FakeApi()
         api.store['facility-hub-admin'] = { retries: { retries: [retry(1)] } }
+        api.protect('facility-hub-admin', 'retries')
         await resend(api, group, who)
         expect(
             (api.entry('facility-hub-admin', 'retries') as { retries: Retry[] })
@@ -377,6 +379,7 @@ describe('discardGroup', () => {
     it('appends a discard of the group to the retries, with admin-entry sharing', async () => {
         const api = new FakeApi()
         api.store['facility-hub-admin'] = { retries: { retries: [retry(1)] } }
+        api.protect('facility-hub-admin', 'retries')
         await discardGroup(api, group, { ...who, managers: 'HubGrpMgrs' })
         expect(api.entry('facility-hub-admin', 'retries')).toMatchObject({
             retries: [
@@ -485,5 +488,49 @@ describe('scopeOf', () => {
         expect(scopeOf({ superuser: true, paths: [] }, hubs)).toEqual([
             'Root0000001',
         ])
+    })
+})
+
+// Two managers asking at the same time (review O-32).
+describe('requests made at once', () => {
+    const issue = (n: number) => ({
+        key: `hub-a-${n}`,
+        hub: 'hub-a',
+        codes: ['E1'],
+    })
+    const who = (n: number) => ({
+        by: 'manager',
+        at: '2026-12-22T12:00:00Z',
+        id: `d${n}`,
+    })
+
+    it('are both kept', async () => {
+        const api = new FakeApi()
+        api.store['facility-hub-admin'] = { retries: { retries: [] } }
+        const lists = await Promise.all(
+            [1, 2].map((n) => discardChange(api, issue(n), who(n)))
+        )
+        const ids = (await readRetries(api)).map((r) => r.id)
+        expect(ids.sort()).toEqual(['d1', 'd2'])
+        expect(lists[0].map((r) => r.id)).toContain('d1')
+        expect(lists[1].map((r) => r.id)).toContain('d2')
+    })
+
+    it('are reported as not made when others keep replacing them', async () => {
+        const api = new FakeApi()
+        api.store['facility-hub-admin'] = { retries: { retries: [] } }
+        const request = api.request.bind(api)
+        api.request = async (method, path, body) => {
+            const answer = await request(method, path, body)
+            if (method === 'PUT') {
+                api.store['facility-hub-admin'].retries = {
+                    retries: [retry(1)],
+                }
+            }
+            return answer
+        }
+        await expect(discardChange(api, issue(1), who(1))).rejects.toThrow(
+            /saved at the same time/
+        )
     })
 })

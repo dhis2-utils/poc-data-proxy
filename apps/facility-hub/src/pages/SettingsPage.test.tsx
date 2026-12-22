@@ -2,8 +2,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { act } from 'react-dom/test-utils'
-import { AccountsSettingsCard } from './SettingsPage'
+import { AccountsSettingsCard, SettingsPage } from './SettingsPage'
 import { FakeApi } from '@/hubaccount/fakeApi'
+import { ensureAdminEntries } from '@/hubs/adminEntry'
 import { accountsValue } from '@/hubs/useHubs'
 
 // React's act() outside a testing library.
@@ -24,6 +25,13 @@ class Central extends FakeApi {
         }
         if (path.startsWith('/userRoles?')) {
             return { userRoles: [{ id: 'R', displayName: 'Role R' }] }
+        }
+        const named =
+            /^\/(programs|trackedEntityTypes|dataSets|trackedEntityAttributes)\?/.exec(
+                path
+            )
+        if (named) {
+            return { [named[1]]: [] }
         }
         return super.request(method, path, body)
     }
@@ -60,6 +68,7 @@ const count = (text: string, part: string) => text.split(part).length - 1
 describe('the hub managers and hub owners groups', () => {
     beforeEach(() => {
         mockCentral.api = new Central()
+        mockCentral.api.protect('facility-hub-admin', 'accounts')
         mockCentral.api.superuser = true
     })
 
@@ -141,5 +150,189 @@ describe('the hub managers and hub owners groups', () => {
                 null
             )
         ).toEqual({ group: 'G', role: 'R' })
+    })
+})
+
+const settle = async () => {
+    for (let i = 0; i < 15; i++) {
+        await act(() => new Promise((r) => setTimeout(r, 3)))
+    }
+}
+
+const clickIn = async (card: ParentNode, label: string) => {
+    const b = [...card.querySelectorAll('button')].find(
+        (x) => x.textContent === label
+    )
+    act(() => b!.click())
+    await settle()
+}
+
+describe('naming the hub managers group', () => {
+    const NOT_SHARED = 'Not yet shared with the hub managers group'
+    beforeEach(() => {
+        mockCentral.api = new Central()
+        mockCentral.api.protect('facility-hub-admin', 'accounts')
+        mockCentral.api.superuser = true
+    })
+
+    // Cut short, it says what is missing, and the next save shares it (review O-33).
+    it('shows what is not shared yet, and shares it at the next save', async () => {
+        const api = mockCentral.api
+        await ensureAdminEntries(api)
+        api.store['facility-hub-admin'].accounts = {
+            group: 'G',
+            role: 'R',
+            managers: 'Managers',
+        }
+        const div = await render()
+        await settle()
+        expect(div.textContent).toContain(NOT_SHARED)
+        expect(div.textContent).toContain('facility-hub-admin/release')
+        await clickIn(div, 'Save')
+        expect(div.textContent).not.toContain(NOT_SHARED)
+        expect(api.sharing['meta-facility-hub-admin-release']).toMatchObject({
+            object: {
+                userGroupAccesses: [{ id: 'Managers', access: 'rw------' }],
+            },
+        })
+    })
+
+    // Someone who made the entry first would name their own group (review O-39).
+    it('does not take it from an entry someone else made', async () => {
+        const api = mockCentral.api
+        api.addUser('SomeoneElse')
+        api.store['facility-hub-admin'] = {
+            accounts: { group: 'G', role: 'R', managers: 'Other' },
+        }
+        api.creators['facility-hub-admin/accounts'] = 'SomeoneElse'
+        const div = await render()
+        expect(div.textContent).not.toContain('Group Other')
+        expect(div.querySelectorAll('.root.disabled')).toHaveLength(0)
+    })
+})
+
+describe('the settings of every hub', () => {
+    const config = (key: string) =>
+        mockCentral.api.entry('facility-hub-config', key)
+    const open = async (client = new QueryClient()) => {
+        const div = document.createElement('div')
+        act(() => {
+            createRoot(div).render(
+                <QueryClientProvider client={client}>
+                    <SettingsPage />
+                </QueryClientProvider>
+            )
+        })
+        await settle()
+        return (title: string) =>
+            [...div.querySelectorAll('h2')].find(
+                (h) => h.textContent === title
+            )!.parentElement!
+    }
+    beforeEach(() => {
+        mockCentral.api = new Central()
+        mockCentral.api.protect('facility-hub-admin', 'accounts')
+        mockCentral.api.superuser = true
+        mockCentral.api.store['facility-hub-admin'] = {
+            accounts: { group: 'G', role: 'R' },
+        }
+    })
+
+    // The page writes what the user changed, not all it once read (review O-32).
+    it("keep another manager's change when saved from an older page", async () => {
+        const api = mockCentral.api
+        api.store['facility-hub-config'] = {
+            retention: { defaultMonths: 0, programs: {} },
+        }
+        api.protect('facility-hub-config', 'retention')
+        const card = (await open())('Tracker retention')
+        api.store['facility-hub-config'].retention = {
+            defaultMonths: 24,
+            programs: { P1: 12 },
+        }
+        await clickIn(card, 'Save')
+        expect(card.textContent).toContain('Saved')
+        expect(config('retention')).toMatchObject({
+            defaultMonths: 24,
+            programs: { P1: 12 },
+        })
+        // The form shows what central has.
+        expect(card.querySelector('input')!.value).toBe('24')
+    })
+
+    // Written by hand, or under other limits: the value a manager means to correct.
+    it.each([
+        {
+            key: 'tokens',
+            title: 'Token lifetime',
+            field: 0,
+            stored: { expiryDays: 3 },
+            corrected: { expiryDays: 30 },
+        },
+        {
+            key: 'retention',
+            title: 'Tracker retention',
+            field: 1,
+            stored: { defaultMonths: 6, programs: { P1: 5000 } },
+            corrected: { defaultMonths: 6, programs: { P1: 30 } },
+        },
+    ])(
+        'correct a stored value outside the limits: $key',
+        async ({ key, title, field, stored, corrected }) => {
+            mockCentral.api.store['facility-hub-config'] = { [key]: stored }
+            mockCentral.api.protect('facility-hub-config', key)
+            const card = (await open())(title)
+            const input = card.querySelectorAll('input')[field]
+            act(() => {
+                Object.getOwnPropertyDescriptor(
+                    HTMLInputElement.prototype,
+                    'value'
+                )!.set!.call(input, '30')
+                input.dispatchEvent(new Event('input', { bubbles: true }))
+            })
+            await clickIn(card, 'Save')
+            expect(card.textContent).toContain('Saved')
+            expect(config(key)).toMatchObject(corrected)
+        }
+    )
+
+    it('keep what was typed when a later read fails', async () => {
+        const api = mockCentral.api
+        const client = new QueryClient({
+            defaultOptions: { queries: { retry: false } },
+        })
+        const card = (await open(client))('Tracker retention')
+        const input = card.querySelector('input')!
+        act(() => {
+            Object.getOwnPropertyDescriptor(
+                HTMLInputElement.prototype,
+                'value'
+            )!.set!.call(input, '30')
+            input.dispatchEvent(new Event('input', { bubbles: true }))
+        })
+        api.cutNext.add('GET /dataStore/facility-hub-config/tokens')
+        act(() => void client.refetchQueries(['adminEntry']))
+        await settle()
+        const page = card.parentElement!
+        expect(page.textContent).toContain('Could not refresh')
+        expect(page.textContent).toContain('Failed to fetch')
+        expect(page.contains(input)).toBe(true)
+        expect(input.value).toBe('30')
+    })
+
+    it('turn the count of overwrites off and on (review O-39)', async () => {
+        const api = mockCentral.api
+        const card = (await open())('Offline saves over newer changes')
+        const box = card.querySelector<HTMLInputElement>(
+            'input[type=checkbox]'
+        )!
+        expect(box.checked).toBe(true)
+        act(() => box.click())
+        await clickIn(card, 'Save')
+        expect(config('overwrites')).toMatchObject({ off: true })
+        expect(api.sharing['meta-facility-hub-config-overwrites']).toBeDefined()
+        act(() => box.click())
+        await clickIn(card, 'Save')
+        expect(config('overwrites')).toMatchObject({ off: false })
     })
 })

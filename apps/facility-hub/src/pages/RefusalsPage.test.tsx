@@ -26,8 +26,13 @@ const hub = (id: string, count: number): HubRow =>
     }) as unknown as HubRow
 
 const mockHubs = [hub('HubA', 3), hub('HubB', 4)]
+const mockRead: { error: Error | null; hubs?: HubRow[] } = { error: null }
 jest.mock('@/hubs/useHubs', () => ({
-    useHubs: () => ({ hubs: mockHubs, isLoading: false, error: null }),
+    useHubs: () => ({
+        hubs: mockRead.hubs ?? mockHubs,
+        isLoading: false,
+        error: mockRead.error,
+    }),
     useAdminEntry: () => ({ value: null }),
 }))
 jest.mock('@/hooks/useMe', () => ({
@@ -51,6 +56,28 @@ const buttons = (label: string) =>
         (b) => b.textContent === label
     )
 
+const render = async () => {
+    document.body.innerHTML = ''
+    const div = document.createElement('div')
+    document.body.appendChild(div)
+    const root = createRoot(div)
+    const client = new QueryClient()
+    const show = () =>
+        act(async () => {
+            root.render(
+                <QueryClientProvider client={client}>
+                    <RefusalsPage />
+                </QueryClientProvider>
+            )
+        })
+    await show()
+    // Lets the list of earlier requests load.
+    await act(async () => {
+        await new Promise((r) => setTimeout(r, 0))
+    })
+    return show
+}
+
 const click = (b: HTMLElement) =>
     act(async () => {
         b.dispatchEvent(new MouseEvent('click', { bubbles: true }))
@@ -59,20 +86,7 @@ const click = (b: HTMLElement) =>
 describe('group Resend', () => {
     beforeEach(async () => {
         ;(resend as jest.Mock).mockClear()
-        document.body.innerHTML = ''
-        const div = document.createElement('div')
-        document.body.appendChild(div)
-        await act(async () => {
-            createRoot(div).render(
-                <QueryClientProvider client={new QueryClient()}>
-                    <RefusalsPage />
-                </QueryClientProvider>
-            )
-        })
-        // Lets the list of earlier requests load.
-        await act(async () => {
-            await new Promise((r) => setTimeout(r, 0))
-        })
+        await render()
     })
 
     it('asks first, with its reach, and writes the instruction on confirm', async () => {
@@ -101,5 +115,45 @@ describe('group Resend', () => {
         await click(buttons('Cancel')[0])
         expect(resend).not.toHaveBeenCalled()
         expect(document.body.textContent).not.toContain('Resend refused saves')
+    })
+})
+
+describe('the page', () => {
+    const refusedWith = (code: string) => {
+        const h = hub('HubC', 1)
+        h.heartbeat!.refused![0].code = code
+        return h
+    }
+    afterEach(() => {
+        mockRead.error = null
+        mockRead.hubs = undefined
+    })
+
+    it('stays, with what was typed, when a later read fails', async () => {
+        mockRead.hubs = [refusedWith('NO_LOGIN')]
+        const show = await render()
+        const input = document.body.querySelector('input')!
+        act(() => {
+            Object.getOwnPropertyDescriptor(
+                HTMLInputElement.prototype,
+                'value'
+            )!.set!.call(input, 'nurse_b')
+            input.dispatchEvent(new Event('input', { bubbles: true }))
+        })
+        mockRead.error = new Error('Failed to fetch')
+        await show()
+        expect(document.body.textContent).toContain('Could not refresh')
+        expect(document.body.textContent).toContain('Failed to fetch')
+        expect(document.body.querySelector('input')).toBe(input)
+        expect(input.value).toBe('nurse_b')
+    })
+
+    it.each([
+        ['NO_ANSWER', 'Central gave this save no answer'],
+        ['DAMAGED', 'The save is damaged on the hub'],
+    ])('explains %s', async (code, text) => {
+        mockRead.hubs = [refusedWith(code)]
+        await render()
+        expect(document.body.textContent).toContain(text)
     })
 })

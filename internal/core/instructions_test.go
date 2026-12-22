@@ -128,6 +128,19 @@ func TestInstructionDatedAheadOfCentral(t *testing.T) {
 			if !h.Signed(kind, sign(`{"version":"9.9.9","percent":10}`, now.Add(2*time.Minute))) {
 				t.Error("an instruction from a computer two minutes fast was not taken")
 			}
+			// The bounds the Facility Hub app keeps to (apps/facility-hub/src/hubs/
+			// adminEntry.ts, issuedAhead): five minutes ahead is taken, and so is the app's
+			// next instruction, dated just after it.
+			if !h.Signed(kind, sign(`{"version":"9.9.9","percent":20}`, now.Add(5*time.Minute))) {
+				t.Error("an instruction dated five minutes ahead was not taken")
+			}
+			if h.Signed(kind, sign(`{"version":"9.9.9","percent":50}`, now.Add(6*time.Minute))) {
+				t.Error("an instruction dated six minutes ahead was taken")
+			}
+			h.noteCentralDate(now.Add(time.Second))
+			if !h.Signed(kind, sign(`{"version":"9.9.9","percent":0}`, now.Add(5*time.Minute+time.Millisecond))) {
+				t.Error("the app's next instruction, dated just after one five minutes ahead, was not taken")
+			}
 			if h.Signed(kind, stop) {
 				t.Error("an older instruction, replayed, was taken")
 			}

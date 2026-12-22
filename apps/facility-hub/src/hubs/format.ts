@@ -33,3 +33,12 @@ export const when = (iso: string | undefined | null): string => {
     const t = iso ? Date.parse(iso) : NaN
     return Number.isNaN(t) ? '' : new Date(t).toLocaleString()
 }
+
+// Quoted; a cell a spreadsheet would read as a formula starts with ' (facility names
+// and hub IDs come from the registry, which hub owners write).
+const csvCell = (s: string) =>
+    `"${(/^[=+\-@]/.test(s) ? `'${s}` : s).replace(/"/g, '""')}"`
+
+/** Rows as a CSV file, with the byte order mark Excel needs to read accents. */
+export const csvText = (rows: string[][]): string =>
+    `\ufeff${rows.map((r) => r.map(csvCell).join(',')).join('\n')}`

@@ -118,7 +118,8 @@ export const HubsPage = () => {
             </div>
         )
     }
-    if (error) {
+    // Read again in the background and failed: the list stays, with what was typed.
+    if (error && !hubs) {
         return (
             <NoticeBox error title={i18n.t('Could not load the hubs')}>
                 {error.message}
@@ -135,6 +136,11 @@ export const HubsPage = () => {
     return (
         <div className={styles.page}>
             <h1 className={styles.title}>{i18n.t('Facility hubs')}</h1>
+            {error && (
+                <NoticeBox warning title={i18n.t('Could not refresh')}>
+                    {error.message}
+                </NoticeBox>
+            )}
             {canManage && waiting > 0 && (
                 <NoticeBox title={i18n.t('Hubs waiting for approval')}>
                     {waiting === 1

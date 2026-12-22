@@ -14,7 +14,8 @@ export const ManagersOnly = ({ children }: PropsWithChildren) => {
             </div>
         )
     }
-    if (error) {
+    // A later read that fails takes nothing away: what was open stays open.
+    if (error && !canManage) {
         return (
             <NoticeBox error title={i18n.t('Could not read your user')}>
                 {error.message}

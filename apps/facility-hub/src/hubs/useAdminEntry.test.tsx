@@ -49,6 +49,7 @@ const until = async (ok: () => boolean) => {
 describe('useAdminEntry', () => {
     beforeEach(() => {
         mockCentral.api = new FakeApi()
+        mockCentral.api.protect('facility-hub-admin', 'accounts')
         mockCentral.api.store['facility-hub-admin'] = {
             accounts: { group: 'G', role: 'R', managers: 'HubGrpMgrs' },
         }
@@ -75,7 +76,9 @@ describe('useAdminEntry', () => {
                 )
         )
         await act(() => new Promise((r) => setTimeout(r, 5)))
-        await act(() => entry().save.mutateAsync({ defaultMonths: 12 }))
+        await act(() =>
+            entry().update.mutateAsync(() => ({ defaultMonths: 12 }))
+        )
         expect(
             mockCentral.api.entry('facility-hub-config', 'retention')
         ).toMatchObject({
@@ -99,7 +102,9 @@ describe('useAdminEntry', () => {
             'accounts'
         )
         await until(() => !entry().isLoading)
-        await act(() => entry().save.mutateAsync({ group: 'G2', role: 'R' }))
+        await act(() =>
+            entry().update.mutateAsync(() => ({ group: 'G2', role: 'R' }))
+        )
         expect(
             mockCentral.api.sharing['meta-facility-hub-admin-accounts']
         ).toEqual({
@@ -116,10 +121,12 @@ describe('useAdminEntry', () => {
 describe('useAdminEntry update', () => {
     beforeEach(() => {
         mockCentral.api = new FakeApi()
+        mockCentral.api.protect('facility-hub-admin', 'accounts')
         mockCentral.api.store['facility-hub-admin'] = {
             accounts: { group: 'G', role: 'R', managers: 'HubGrpMgrs' },
             release: { version: '0.3.0', pilotHubs: ['a'], percent: 10 },
         }
+        mockCentral.api.protect('facility-hub-admin', 'release', 'HubGrpMgrs')
     })
 
     it('changes the entry as central has it now, not as it was read', async () => {

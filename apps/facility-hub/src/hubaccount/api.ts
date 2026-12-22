@@ -15,6 +15,8 @@ export interface Api {
         body?: unknown,
         contentType?: string
     ): Promise<unknown>
+    /** The time on central's clock, by its latest answer (missing: use this computer's). */
+    now?(): Date
 }
 
 /** GET path, or null if central answers 404 (a dataStore key or namespace not made yet). */

@@ -23,7 +23,7 @@ import { HubHistory } from '@/components/hub/HubHistory'
 import { useCanManage } from '@/hooks/useCanManage'
 import { flagSentence } from '@/hubs/flagText'
 import { ago, gb, when } from '@/hubs/format'
-import { captureLink, closersOf, closerText } from '@/hubs/issues'
+import { captureLink, closersOf, closerText, hubCodeText } from '@/hubs/issues'
 import { parseMiss } from '@/hubs/misses'
 import { issueCodes } from '@/hubs/refusals'
 import { saveTotals } from '@/hubs/saves'
@@ -55,7 +55,9 @@ export const HubPage = () => {
         )
     }
     const err = error ?? (detail.error as Error | null)
-    if (err) {
+    // Read again in the background and failed: the page stays, with the approval under
+    // way or its result (review O-34).
+    if (err && !(hubs && detail.data)) {
         return (
             <NoticeBox error title={i18n.t('Could not load the hub')}>
                 {err.message}
@@ -91,6 +93,11 @@ export const HubPage = () => {
                 {facility}{' '}
                 <span className={styles.muted}>{place(hub.orgUnit)}</span>
             </h1>
+            {err && (
+                <NoticeBox warning title={i18n.t('Could not refresh')}>
+                    {err.message}
+                </NoticeBox>
+            )}
             {hub.retired && (
                 <span>
                     <Tag neutral>
@@ -125,7 +132,7 @@ export const HubPage = () => {
                 </NoticeBox>
             )}
             <HubHistory hub={hub} />
-            {canManage && <UndoReplacement hub={hub} />}
+            {canManage && <UndoReplacement hub={hub} hubs={hubs ?? []} />}
             <div className={styles.card}>
                 <h2 className={styles.subtitle}>{i18n.t('Latest report')}</h2>
                 <dl className={styles.facts}>
@@ -462,7 +469,7 @@ export const HubPage = () => {
                                     <DataTableCell>
                                         {is.superseded
                                             ? i18n.t(
-                                                  "Superseded. Central changed the record since, and the hub shows central's version. Resend its group on the Refusals page, or discard it."
+                                                  "Superseded. Central changed the record since, and the hub shows central's version. Resend its group on the Refused saves page, or discard it."
                                               )
                                             : closersOf(
                                                   issueCodes(is),
@@ -470,6 +477,14 @@ export const HubPage = () => {
                                               )
                                                   .map(closerText)
                                                   .join('; ')}
+                                        {issueCodes(is).map((code) => (
+                                            <div
+                                                key={code}
+                                                className={styles.muted}
+                                            >
+                                                {hubCodeText(code)}
+                                            </div>
+                                        ))}
                                     </DataTableCell>
                                     <DataTableCell>
                                         {is.error?.message}

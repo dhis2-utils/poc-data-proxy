@@ -5,14 +5,14 @@ import { ensureAdminEntries } from '@/hubs/adminEntry'
 import { AccountsSettings, useAdminEntry } from '@/hubs/useHubs'
 
 /**
- * Creates the missing facility-hub-admin entries, protected, when a superuser or hub
- * manager opens the app (ensureAdminEntries). Once per visit; it returns the error
- * when one could not be created, for the layout to show.
+ * Creates the missing facility-hub-admin entries, protected, and closes those left open
+ * to everyone, when a superuser or hub manager opens the app (ensureAdminEntries). Once per visit; it returns the error
+ * when one could not be written, for the layout to show.
  */
 export const useEnsureAdminEntries = () => {
     const api = useApi()
     const client = useQueryClient()
-    const { canManage, isLoading } = useCanManage()
+    const { canManage, superuser, isLoading } = useCanManage()
     const { value: settings } = useAdminEntry<AccountsSettings>(
         'facility-hub-admin',
         'accounts'
@@ -23,7 +23,11 @@ export const useEnsureAdminEntries = () => {
         staleTime: Infinity,
         retry: false,
         queryFn: async () => {
-            const made = await ensureAdminEntries(api, settings?.managers)
+            const made = await ensureAdminEntries(
+                api,
+                settings?.managers,
+                superuser
+            )
             if (made.length > 0) {
                 client.invalidateQueries(['adminEntry'])
             }

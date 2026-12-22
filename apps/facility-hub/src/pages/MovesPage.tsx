@@ -22,7 +22,7 @@ import styles from './Pages.module.css'
 import { ManagersOnly } from '@/components/hub/ManagersOnly'
 import { fromBase64 } from '@/hubaccount/approve'
 import { checkAddress, moveCode, normalizeAddress } from '@/hubaccount/codes'
-import { when } from '@/hubs/format'
+import { csvText, when } from '@/hubs/format'
 import {
     CentralMove,
     useAdminEntry,
@@ -30,6 +30,11 @@ import {
     useMoveKeys,
     place,
 } from '@/hubs/useHubs'
+
+type Move = Partial<CentralMove>
+
+const sameMove = (a?: Move | null, b?: Move | null) =>
+    (a?.url ?? '') === (b?.url ?? '') && (a?.from ?? '') === (b?.from ?? '')
 
 // A planned move: hubs read it from the current central and switch once the old
 // address has stopped answering (docs/OPERATIONS.md, "Moving central").
@@ -41,18 +46,34 @@ const PlannedMove = () => {
         value: move,
         isLoading,
         error,
-        save,
-    } = useAdminEntry<Partial<CentralMove>>(
-        'facility-hub-admin',
-        'central-move'
-    )
-    const announcing = !!save.variables?.url
+        update: save,
+    } = useAdminEntry<Move>('facility-hub-admin', 'central-move')
+    const [announcing, setAnnouncing] = useState(false)
     const [url, setUrl] = useState('')
     const [from, setFrom] = useState('')
     // A move announced moves every hub: asked again first.
     const [confirming, setConfirming] = useState(false)
     if (isLoading) {
         return <CircularLoader small />
+    }
+    // Writes next, unless another manager changed the move since the page read it: a
+    // Withdraw would remove their announcement (review O-32). latest is null where only
+    // someone who is no manager wrote: hubs ignore that, and it is replaced.
+    const write = (next: Move, onSettled?: () => void) => {
+        setAnnouncing(!!next.url)
+        save.mutate(
+            (latest) => {
+                if (latest && !sameMove(latest, move)) {
+                    throw new Error(
+                        i18n.t(
+                            'The planned move was changed meanwhile. Check it and try again.'
+                        )
+                    )
+                }
+                return next
+            },
+            { onSettled }
+        )
     }
     const problem = url.trim()
         ? (checkAddress(url) ??
@@ -89,7 +110,7 @@ const PlannedMove = () => {
                     <Button
                         small
                         destructive
-                        onClick={() => save.mutate({})}
+                        onClick={() => write({})}
                         loading={save.isLoading && !announcing}
                     >
                         {i18n.t('Withdraw')}
@@ -144,7 +165,7 @@ const PlannedMove = () => {
                                 primary
                                 loading={save.isLoading}
                                 onClick={() =>
-                                    save.mutate(
+                                    write(
                                         {
                                             url: normalizeAddress(url),
                                             ...(from && {
@@ -153,10 +174,7 @@ const PlannedMove = () => {
                                                 ).toISOString(),
                                             }),
                                         },
-                                        {
-                                            onSettled: () =>
-                                                setConfirming(false),
-                                        }
+                                        () => setConfirming(false)
                                     )
                                 }
                             >
@@ -174,11 +192,6 @@ const PlannedMove = () => {
         </div>
     )
 }
-
-// Quoted; a cell a spreadsheet would read as a formula starts with ' (facility names
-// and hub IDs come from the registry, which hub owners write).
-const csvCell = (s: string) =>
-    `"${(/^[=+\-@]/.test(s) ? `'${s}` : s).replace(/"/g, '""')}"`
 
 // Move codes after an unplanned move: one per hub, for the new address, computed here
 // from the hubs' move keys (docs/FACILITY-HUB-APP.md). Nothing is written.
@@ -209,17 +222,19 @@ const MoveCodes = () => {
     }, [hubs, keys.data, shown])
 
     const download = () => {
-        const lines = [
-            ['Facility', 'District', 'Hub', 'Address', 'Code'].join(','),
-            ...rows.map((r) =>
-                [r.facility, r.district, r.id, normalizeAddress(shown), r.code]
-                    .map(csvCell)
-                    .join(',')
-            ),
-        ]
+        const text = csvText([
+            ['Facility', 'District', 'Hub', 'Address', 'Code'],
+            ...rows.map((r) => [
+                r.facility,
+                r.district,
+                r.id,
+                normalizeAddress(shown),
+                r.code,
+            ]),
+        ])
         const a = document.createElement('a')
         a.href = URL.createObjectURL(
-            new Blob([lines.join('\n')], { type: 'text/csv' })
+            new Blob([text], { type: 'text/csv;charset=utf-8' })
         )
         a.download = 'move-codes.csv'
         a.click()

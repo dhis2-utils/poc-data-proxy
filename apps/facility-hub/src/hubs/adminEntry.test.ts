@@ -5,8 +5,10 @@ import {
     addHubCodes,
     configKeys,
     ensureAdminEntries,
+    readAccounts,
     shareAccountsGroup,
     shareAdminEntries,
+    unsharedEntries,
     writeAdminEntry,
 } from './adminEntry'
 import { toBase64 } from '@/hubaccount/approve'
@@ -330,5 +332,311 @@ describe('shareAccountsGroup', () => {
         const api = new FakeApi()
         await shareAccountsGroup(api, { group: 'HubGrpAccts' })
         expect(api.log).toEqual(['GET /sharing'])
+    })
+})
+
+// Two managers, and entries made by others (reviews O-31, O-32, O-33, O-35, O-39).
+describe('entries of several authors', () => {
+    const managers = 'HubGrpMgrs'
+    const release = 'facility-hub-admin/release'
+    const keyA = new Uint8Array(32).fill(1)
+    const approved = (...hubs: string[]) => {
+        const api = new FakeApi()
+        api.addUser('ManagerA001', { groups: [managers] })
+        api.addUser('ManagerB001', { groups: [managers] })
+        api.addUser('SuperUser01', { authorities: ['ALL'] })
+        api.addUser('SomeoneElse')
+        api.store['facility-hub-keys'] = Object.fromEntries(
+            hubs.map((h) => [h, { moveKey: toBase64(keyA) }])
+        )
+        return api
+    }
+    const codeOf = (v: Record<string, unknown>, kind: string, hub: string) =>
+        (v.codes as Record<string, string>)[hub] ===
+        instructionCode(keyA, hub, { kind, obj: v })
+
+    it.each(['ManagerA001', 'SuperUser01'])(
+        "writes over %s's entry in place: a cut link loses nothing",
+        async (author) => {
+            const api = approved('hub-a')
+            api.me = author
+            await writeAdminEntry(api, {
+                key: 'release',
+                value: { version: '1' },
+                managers,
+            })
+            api.me = 'ManagerB001'
+            api.log = []
+            api.cutNext.add(`PUT /dataStore/${release}`)
+            const write = () =>
+                writeAdminEntry(api, {
+                    key: 'release',
+                    value: { version: '2' },
+                    managers,
+                })
+            await expect(write()).rejects.toThrow('Failed to fetch')
+            expect(api.entry('facility-hub-admin', 'release')?.version).toBe(
+                '1'
+            )
+            await write()
+            expect(api.entry('facility-hub-admin', 'release')?.version).toBe(
+                '2'
+            )
+            expect(api.log.filter((l) => l.startsWith('DELETE'))).toEqual([])
+        }
+    )
+
+    it('takes the entry of someone no longer a manager over, with the content a manager signed', async () => {
+        const api = approved('hub-a')
+        api.me = 'ManagerA001'
+        await writeAdminEntry(api, {
+            key: 'release',
+            value: { version: '1' },
+            managers,
+        })
+        api.users.ManagerA001.groups = []
+        api.me = 'ManagerB001'
+        await writeAdminEntry<Record<string, unknown>>(api, {
+            key: 'release',
+            value: (latest) => ({ ...latest, percent: 10 }),
+            managers,
+        })
+        expect(api.creators[release]).toBe('ManagerB001')
+        expect(api.entry('facility-hub-admin', 'release')).toMatchObject({
+            version: '1',
+            percent: 10,
+        })
+    })
+
+    it('does not build on what someone else put in an entry', async () => {
+        const api = approved('hub-a')
+        api.store['facility-hub-admin'] = {
+            retries: { retries: ['planted'], codes: { 'hub-a': 'forged' } },
+        }
+        api.creators['facility-hub-admin/retries'] = 'SomeoneElse'
+        const seen: unknown[] = []
+        await writeAdminEntry(api, {
+            key: 'retries',
+            value: (latest) => {
+                seen.push(latest)
+                return { retries: [] }
+            },
+            managers,
+        })
+        expect(seen).toEqual([null])
+        expect(api.creators['facility-hub-admin/retries']).toBe(api.me)
+    })
+
+    it("dates an instruction by central's clock, and after the one it replaces", async () => {
+        const api = approved('hub-a')
+        const write = async (now: string) => {
+            api.now = () => new Date(now)
+            await writeAdminEntry(api, { key: 'release', value: {}, managers })
+            const v = api.entry('facility-hub-admin', 'release')!
+            expect(codeOf(v, release, 'hub-a')).toBe(true)
+            return v.issued
+        }
+        expect(await write('2026-12-22T08:03:00.000Z')).toBe(
+            '2026-12-22T08:03:00.000Z'
+        )
+        // A clock three minutes behind the last writer's.
+        expect(await write('2026-12-22T08:00:00.000Z')).toBe(
+            '2026-12-22T08:03:00.001Z'
+        )
+        // Hubs took one dated up to five minutes ahead (internal/core/instructions.go,
+        // issuedAhead), so the next one comes after it.
+        await write('2026-12-22T08:05:00.000Z')
+        expect(await write('2026-12-22T08:00:00.000Z')).toBe(
+            '2026-12-22T08:05:00.001Z'
+        )
+        // One further ahead bounds nothing: no hub took it.
+        await write('2026-12-22T08:06:00.000Z')
+        expect(await write('2026-12-22T08:00:59.000Z')).toBe(
+            '2026-12-22T08:00:59.000Z'
+        )
+        await write('2027-12-22T08:00:00.000Z')
+        expect(await write('2026-12-22T08:10:00.000Z')).toBe(
+            '2026-12-22T08:10:00.000Z'
+        )
+    })
+
+    it('signs what was saved before the first approval once a hub is approved', async () => {
+        const api = approved()
+        await writeAdminEntry(api, {
+            namespace: 'facility-hub-config',
+            key: 'reserved',
+            value: { default: 100 },
+            managers,
+        })
+        await ensureAdminEntries(api, managers)
+        for (const hub of ['hub-a', 'hub-b']) {
+            api.store['facility-hub-keys'][hub] = { moveKey: toBase64(keyA) }
+            await addHubCodes(api, hub, managers)
+            const v = api.entry('facility-hub-config', 'reserved')!
+            expect(v.default).toBe(100)
+            expect(codeOf(v, 'facility-hub-config/reserved', hub)).toBe(true)
+        }
+        // Nothing in it to act on.
+        expect(api.entry('facility-hub-admin', 'release')).not.toHaveProperty(
+            'codes'
+        )
+    })
+
+    it('does not sign, at an approval, what someone else wrote or could write', async () => {
+        const api = approved('hub-a')
+        await writeAdminEntry(api, {
+            namespace: 'facility-hub-config',
+            key: 'retention',
+            value: { defaultMonths: 1 },
+            managers,
+            sign: false,
+        })
+        api.creators['facility-hub-config/retention'] = 'SomeoneElse'
+        api.store['facility-hub-config'].tokens = { expiryDays: 7 } // open to all
+        await addHubCodes(api, 'hub-a', managers)
+        expect(api.store['facility-hub-config']).toEqual({
+            retention: { defaultMonths: 1 },
+            tokens: { expiryDays: 7 },
+        })
+    })
+
+    it('shares with the managers what an earlier try left, move keys too', async () => {
+        const api = approved('hub-a')
+        api.sharing['meta-facility-hub-keys-hub-a'] = {
+            object: { publicAccess: '--------', userGroupAccesses: [] },
+        }
+        await ensureAdminEntries(api, undefined)
+        const names = async () =>
+            (await unsharedEntries(api, managers)).map((e) => e.kind)
+        expect(await names()).toEqual([
+            'facility-hub-admin/central-move',
+            release,
+            'facility-hub-admin/retries',
+            'facility-hub-keys/hub-a',
+        ])
+        api.cutNext.add(`GET /dataStore/${release}/metaData`)
+        await expect(shareAdminEntries(api, managers)).rejects.toThrow()
+        await shareAdminEntries(api, managers)
+        expect(await names()).toEqual([])
+        expect(api.sharing['meta-facility-hub-keys-hub-a']).toEqual({
+            object: {
+                publicAccess: '--------',
+                userAccesses: [],
+                userGroupAccesses: [{ id: managers, access: 'rw------' }],
+            },
+        })
+    })
+
+    it('reads accounts as not set when no superuser made or signed it', async () => {
+        const api = approved('hub-a')
+        const planted = { managers: 'TheirGroup' }
+        const plant = (v: Record<string, unknown>) => {
+            api.store['facility-hub-admin'] = { accounts: v }
+        }
+        plant(planted)
+        api.creators['facility-hub-admin/accounts'] = 'SomeoneElse'
+        api.protect('facility-hub-admin', 'accounts')
+        expect(await readAccounts(api)).toBeNull()
+        plant({ ...planted, codes: { 'hub-a': 'forged' } })
+        expect(await readAccounts(api)).toBeNull()
+        // A hub manager may not write it either.
+        api.creators['facility-hub-admin/accounts'] = 'ManagerA001'
+        expect(await readAccounts(api)).toBeNull()
+        api.creators['facility-hub-admin/accounts'] = 'SuperUser01'
+        expect(await readAccounts(api)).toMatchObject(planted)
+        // Someone who may not look users up sees it as it is.
+        api.creators['facility-hub-admin/accounts'] = 'SomeoneElse'
+        api.failNext['GET /users/SomeoneElse'] = 403
+        expect(await readAccounts(api)).toMatchObject(planted)
+    })
+
+    // A superuser's entry whose sharing was cut short stays open to everyone, and
+    // whoever may write an entry may also share it with themselves.
+    const open = {
+        'open to all': undefined,
+        'shared with someone': {
+            object: {
+                publicAccess: 'r-------',
+                userAccesses: [{ id: 'SomeoneElse', access: 'rw------' }],
+            },
+        },
+        'shared with another group': {
+            object: {
+                publicAccess: 'r-------',
+                userGroupAccesses: [{ id: 'TheirGroup', access: 'rw------' }],
+            },
+        },
+    }
+    it.each(Object.entries(open))(
+        "does not count what is in a superuser's entry %s",
+        async (_name, sharing) => {
+            const api = approved('hub-a')
+            const put = (key: string, v: unknown) => {
+                api.store['facility-hub-admin'] = {
+                    ...api.store['facility-hub-admin'],
+                    [key]: v,
+                }
+                api.creators[`facility-hub-admin/${key}`] = 'SuperUser01'
+                if (sharing) {
+                    api.sharing[`meta-facility-hub-admin-${key}`] = sharing
+                }
+            }
+            put('accounts', { managers: 'TheirGroup' })
+            put('retries', { retries: ['planted'] })
+            expect(await readAccounts(api)).toBeNull()
+            await addHubCodes(api, 'hub-a', managers)
+            for (const key of ['accounts', 'retries']) {
+                expect(api.entry('facility-hub-admin', key)).not.toHaveProperty(
+                    'codes'
+                )
+                const { latest } = await writeAdminEntry(api, {
+                    key,
+                    value: {},
+                    managers: key === 'accounts' ? undefined : managers,
+                })
+                expect(latest).toBeNull()
+                // Written in place all the same, and closed.
+                expect(api.creators[`facility-hub-admin/${key}`]).toBe(
+                    'SuperUser01'
+                )
+                expect(
+                    api.sharing[`meta-facility-hub-admin-${key}`]
+                ).toMatchObject({
+                    object: { publicAccess: 'r-------', userAccesses: [] },
+                })
+            }
+        }
+    )
+
+    it('closes an entry left open to all when the app opens, emptied unless signed', async () => {
+        const api = approved('hub-a')
+        api.me = 'SuperUser01'
+        api.cutNext.add('POST /sharing')
+        await expect(ensureAdminEntries(api, managers, true)).rejects.toThrow()
+        api.store['facility-hub-admin'].accounts = { managers: 'TheirGroup' }
+        await writeAdminEntry(api, {
+            key: 'release',
+            value: { version: '1' },
+            managers,
+        })
+        const signed = api.entry('facility-hub-admin', 'release')
+        delete api.sharing['meta-facility-hub-admin-release']
+
+        // Only a superuser may write accounts: a manager leaves it alone.
+        api.me = 'ManagerA001'
+        await ensureAdminEntries(api, managers)
+        expect(api.sharing['meta-facility-hub-admin-accounts']).toBeUndefined()
+
+        api.me = 'SuperUser01'
+        expect(await ensureAdminEntries(api, managers, true)).toEqual([
+            'accounts',
+        ])
+        expect(api.entry('facility-hub-admin', 'accounts')).toEqual({})
+        expect(api.entry('facility-hub-admin', 'release')).toEqual(signed)
+        for (const key of ['accounts', 'release']) {
+            expect(api.sharing[`meta-facility-hub-admin-${key}`]).toMatchObject(
+                { object: { publicAccess: 'r-------' } }
+            )
+        }
     })
 })
