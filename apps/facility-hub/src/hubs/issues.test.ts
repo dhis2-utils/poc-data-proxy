@@ -1,7 +1,13 @@
 /**
  * @jest-environment node
  */
-import { captureLink, closerOf, closersOf, closerText } from './issues'
+import {
+    captureLink,
+    closerOf,
+    closersOf,
+    closerText,
+    hubCodeText,
+} from './issues'
 
 describe('closerOf', () => {
     it.each([
@@ -16,6 +22,8 @@ describe('closerOf', () => {
         ['E1114', 'nobody'],
         ['E4017', 'nobody'],
         ['E5000', 'parent'],
+        ['NO_ANSWER', 'manager'],
+        ['DAMAGED', 'manager'],
     ])('%s is closed by %s', (code, closer) => {
         expect(closerOf(code)).toBe(closer)
     })
@@ -48,6 +56,21 @@ describe('closerText', () => {
         expect(closerText('author')).toBe('Fixed by the author')
         expect(closerText('central')).toBe('Fixed on central')
         expect(closerText('nobody')).toBe('Fixed by nobody')
+    })
+
+    it('names the hub manager for what neither a fix nor a new save closes', () => {
+        expect(closerText('manager')).toBe('Closed by a hub manager')
+    })
+})
+
+describe('hubCodeText', () => {
+    it("says what happened and what to do for the hub's own codes", () => {
+        expect(hubCodeText('NO_ANSWER')).toMatch(/no answer.*resends/)
+        expect(hubCodeText('DAMAGED')).toMatch(/damaged.*discards/)
+    })
+
+    it("says nothing for central's codes", () => {
+        expect(hubCodeText('E1064')).toBeUndefined()
     })
 })
 

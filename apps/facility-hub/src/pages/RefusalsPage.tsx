@@ -24,6 +24,7 @@ import { ManagersOnly } from '@/components/hub/ManagersOnly'
 import { useMe } from '@/hooks/useMe'
 import { useNamed } from '@/hooks/useNamed'
 import { when } from '@/hubs/format'
+import { hubCodeText } from '@/hubs/issues'
 import {
     discardGroup,
     groupRefusals,
@@ -123,7 +124,8 @@ const Refusals = () => {
         )
     }
     const err = error ?? (retries.error as Error | null)
-    if (err) {
+    // Read again in the background and failed: the page stays, with what was typed.
+    if (err && !(hubs && retries.data)) {
         return (
             <NoticeBox error title={i18n.t('Could not load the refusals')}>
                 {err.message}
@@ -136,6 +138,11 @@ const Refusals = () => {
 
     return (
         <>
+            {err && (
+                <NoticeBox warning title={i18n.t('Could not refresh')}>
+                    {err.message}
+                </NoticeBox>
+            )}
             <div className={styles.muted}>
                 {i18n.t(
                     "Saves central refused, added up across the hubs still in use, by kind, programme and error code. Once the cause is fixed on central (a setting, an option, someone's access), Resend asks every hub in your org units to send that group's refused saves again, as their original authors, at its next sync. Central's new answer stands; a save it refuses again shows up here as a fresh refusal. Saves whose author could not log in online for 7 days after central stopped accepting their token (error code NO_LOGIN) can be resent as another user of the hub."
@@ -205,7 +212,12 @@ const Refusals = () => {
                                 <DataTableCell>
                                     {programName(g.program)}
                                 </DataTableCell>
-                                <DataTableCell>{g.code}</DataTableCell>
+                                <DataTableCell>
+                                    {g.code}
+                                    <div className={styles.muted}>
+                                        {hubCodeText(g.code)}
+                                    </div>
+                                </DataTableCell>
                                 <DataTableCell>
                                     {g.count}
                                     {g.superseded ? (

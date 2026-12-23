@@ -962,3 +962,35 @@ func TestPoolWhenPatternRunsShort(t *testing.T) {
 		t.Error("the hub went offline over a short pattern")
 	}
 }
+
+// O-22: review M4's rule on the hub's own page: a user central has refused is out at
+// once, not when their session ends.
+func TestRefusedUserLeavesHubPage(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	web := e.web("nurse_a")
+	web.login()
+	if st, _ := web.do("GET", "/hub/ui", nil); st != 200 {
+		t.Fatalf("/hub/ui: %d", st)
+	}
+	u, _ := e.app.Hub.Store.UserByName("nurse_a")
+	e.app.Hub.Store.SetNeedsLogin(u.ID, true) // as a push or refresh that got 401 does
+	resp, err := web.postForm("/hub/ui/reset", url.Values{"confirm": {"RESET"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if to := resp.Header.Get("Location"); to != "/hub/login" {
+		t.Errorf("reset by the refused account: %d to %q", resp.StatusCode, to)
+	}
+	if e.app.Hub.Mode() != core.ModeActive {
+		t.Error("a refused account reset the hub")
+	}
+	if st, _ := web.do("GET", "/hub/ui", nil); st == 200 {
+		t.Error("a refused account still opens the hub's page")
+	}
+	web.login() // central takes them again
+	if st, _ := web.do("GET", "/hub/ui", nil); st != 200 {
+		t.Errorf("/hub/ui after a new login: %d", st)
+	}
+}

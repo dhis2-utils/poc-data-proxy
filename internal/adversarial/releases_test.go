@@ -467,16 +467,17 @@ func TestN7StricterReleaseWithQueuedSaves(t *testing.T) {
 	r.finish(5 * time.Minute)
 }
 
-// N8: the release key changes. A hub trusts one key, built in. Must hold: a release
-// signed only with a new key is refused; a release signed with the old key that
-// carries the new key is taken, and from then the hub takes releases of the new key
-// and refuses those of the old one. (Written before the rotation path was documented in OPERATIONS.md,
-// "Signing releases"; at the time the docs said only that releases are signed with the supplier's key.)
+// N8: the release key changes, as docs/OPERATIONS.md ("Signing releases") says: one
+// release signed with the old key trusts both keys, the next is signed with the new key
+// and trusts only that. Must hold: a release signed with the new key is refused by a hub
+// that trusts only the old one, and taken once the hub runs the release that trusts
+// both; after that next release, one signed with the old key is refused.
 func TestN8ReleaseKeyChanges(t *testing.T) {
 	ch := newChannel(t)
 	ch.run(ch.dir, ch.tool, "keygen", "-out", filepath.Join(ch.dir, "new"))
 	b, _ := os.ReadFile(filepath.Join(ch.dir, "new.pub"))
-	newKey := "-X github.com/dhis2/facility-hub/internal/upgrade.ReleaseKey=" + strings.TrimSpace(string(b))
+	newPub := strings.TrimSpace(string(b))
+	both := ch.pub + "," + newPub
 	cur := ch.build("", "0.2.0")
 	r := releaseStart(t, cur)
 	e, p := r.e, r.p
@@ -484,8 +485,11 @@ func TestN8ReleaseKeyChanges(t *testing.T) {
 	stop := r.write(500 * time.Millisecond)
 	defer stop()
 	plat := runtime.GOOS + "/" + runtime.GOARCH
-	sign := func(version, key, bin string) {
-		ch.run(ch.dir, ch.tool, "release", "-key", filepath.Join(ch.dir, key+".key"), "-dir",
+	// publish builds a release that trusts these keys and signs it with key, as the
+	// release workflow does.
+	publish := func(version, key, trusted string) {
+		bin := ch.build("", version, "-X github.com/dhis2/facility-hub/internal/upgrade.ReleaseKey="+trusted)
+		ch.run(ch.dir, ch.tool, "release", "-key", filepath.Join(ch.dir, key+".key"), "-trusted", trusted, "-dir",
 			filepath.Join(ch.dir, "channel", "v"+version), "-version", version, plat+"="+bin)
 	}
 	offer := func(what, version string, taken bool) {
@@ -503,14 +507,16 @@ func TestN8ReleaseKeyChanges(t *testing.T) {
 			t.Errorf("%s: taken", what)
 		}
 	}
-	sign("0.3.0", "new", ch.build("", "0.3.0", newKey))
-	offer("signed with the new key only", "0.3.0", false)
-	sign("0.3.1", "release", ch.build("", "0.3.1", newKey))
-	offer("signed with the old key, carrying the new one", "0.3.1", true)
-	sign("0.4.0", "release", ch.build("", "0.4.0", newKey))
-	offer("signed with the old key after the change", "0.4.0", false)
-	sign("0.4.1", "new", ch.build("", "0.4.1", newKey))
-	offer("signed with the new key after the change", "0.4.1", true)
+	publish("0.3.0", "new", newPub)
+	offer("signed with the new key, on a hub that trusts the old one", "0.3.0", false)
+	publish("0.3.1", "release", both)
+	offer("signed with the old key, trusting both", "0.3.1", true)
+	publish("0.4.0", "new", newPub)
+	offer("signed with the new key, trusting only that", "0.4.0", true)
+	publish("0.4.1", "release", ch.pub)
+	offer("signed with the old key after the change", "0.4.1", false)
+	publish("0.4.2", "new", newPub)
+	offer("signed with the new key after the change", "0.4.2", true)
 	time.Sleep(10 * time.Second)
 	stop()
 	r.finish(5 * time.Minute)

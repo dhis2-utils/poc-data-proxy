@@ -73,10 +73,16 @@ func (e *env) cfg() config.Config {
 }
 
 // start builds a hub on e.dir (a "boot").
-func (e *env) start() {
+func (e *env) start() { e.startWith(nil) }
+
+// startWith is start with the data key an upgrade hands over, as in cmd/hub.
+func (e *env) startWith(dk []byte) {
 	devkey.OpenDevice = func() (devkey.Device, error) { return e.device, nil }
 	a, err := app.New(e.cfg(), "0.1.0", false, nil)
 	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := a.Resume(dk); err != nil {
 		e.t.Fatal(err)
 	}
 	e.app = a

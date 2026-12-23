@@ -82,7 +82,7 @@ The hub checks offline only what it can know; central decides on push. In each s
 
 | ID | Scenario | Must hold | Where |
 |---|---|---|---|
-| C1 | The same person edited on central and on the hub offline | Recorded: which edit wins on central, and what the hub shows after the pull; no silent loss of either without a trace | S |
+| C1 | The same person edited on central and on the hub offline | Recorded: which edit wins on central, and what the hub shows after the pull; no silent loss of either without a trace: central's change log holds both (on 2.43 with `enableChangeLog` on, which the test switches on) | S |
 | C2 | A person deleted on central while edited offline | Edit refused (E1114) and closed; the person disappears from the hub | S |
 | C3 | A person transferred to the sibling while the hub is offline, then edited offline | Refused on push, kept, shown | S |
 | C4 | Transferred through the hub while central transfers the person elsewhere | One owner at the end, the one central holds | S |

@@ -1,6 +1,7 @@
 package refusal
 
 import (
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -33,7 +34,12 @@ func newRefusals(t *testing.T) (*Refusals, *store.Store) {
 
 func put(t *testing.T, s *store.Store, slot int64, o *store.Object) {
 	t.Helper()
-	o.Origin, o.Slot, o.Slim, o.Payload = store.OriginLocal, slot, []byte(`{}`), []byte(`{}`)
+	b := []byte(`{}`)
+	if o.Kind == store.KindRelationship {
+		end := func(uid string) tracker.M { return tracker.M{"trackedEntity": tracker.M{"trackedEntity": uid}} }
+		b, _ = json.Marshal(tracker.M{"from": end(o.RelFrom), "to": end(o.RelTo)})
+	}
+	o.Origin, o.Slot, o.Slim, o.Payload = store.OriginLocal, slot, b, b
 	if o.SyncState == "" {
 		o.SyncState = store.SyncPending
 	}
@@ -103,7 +109,7 @@ func TestWhatWaitsForARefusedPerson(t *testing.T) {
 	for _, it := range []*tracker.Item{{UID: en, Kind: store.KindEnrollment, TE: te}, {UID: ev, Kind: store.KindEvent, Enrollment: en},
 		{UID: rel, Kind: store.KindRelationship, From: tracker.Ref{UID: other}, To: tracker.Ref{UID: te}},
 		{UID: relOther, Kind: store.KindRelationship, From: tracker.Ref{UID: ev}, To: tracker.Ref{UID: other}}} {
-		by := r.BlockerOf(it, nil)
+		by := r.BlockerOf(it, nil, nil)
 		if by == "" {
 			t.Fatalf("%s is not blocked", it.UID)
 		}
@@ -123,12 +129,30 @@ func TestWhatWaitsForARefusedPerson(t *testing.T) {
 		t.Errorf("a Resend of the person takes %v, want %v", picked, want)
 	}
 
-	waiting := r.Waiting(map[string]bool{te: true})
+	// An older refusal of the event, for a reason of its own, does not wait.
+	if _, err := s.DB().Exec(`INSERT INTO outbox(seq, user_id, payload_enc, created_at, state) VALUES(7,1,x'00','2026-11-01T00:00:00Z','rejected')`); err != nil {
+		t.Fatal(err)
+	}
+	refuse(7, &tracker.Item{UID: ev, Kind: store.KindEvent}, Refused("E1095", "No stage access"))
+	// Central's own answer for what it refuses with an end of a relationship.
+	refuse(1, &tracker.Item{UID: rel, Kind: store.KindRelationship}, Refused("E5000", "referenced by it cannot be persisted"))
+
+	fs, err := r.Waiting(map[string]bool{te: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var waiting []string
+	for _, f := range fs {
+		if f.OutboxSeq != 1 {
+			t.Errorf("the refusal of save %d does not wait for the person", f.OutboxSeq)
+		}
+		waiting = append(waiting, f.Object)
+	}
 	slices.Sort(waiting)
 	if want := []string{en, ev, rel, relOther}; !slices.Equal(waiting, want) {
 		t.Errorf("waiting for the fixed person: %v, want %v", waiting, want)
 	}
-	if _, err := r.Release(waiting); err != nil {
+	if _, err := r.Resend(fs, 0); err != nil {
 		t.Fatal(err)
 	}
 	for _, uid := range waiting {
@@ -143,7 +167,7 @@ func TestWhatWaitsForARefusedPerson(t *testing.T) {
 func TestOnlyThisModuleReadsIssues(t *testing.T) {
 	banned := []string{"AddIssue", "RejectObject", "Issues", "UnresolvedIssues", "OpenIssuesOf", "OpenIssueObjectsOf",
 		"RecordHasRejected", "ResolvedIssues", "DeleteIssue", "RefusedAt", "ReportIssuesAgain", "MarkIssueReported", "CountIssues",
-		"Requeue", "DiscardOutbox"}
+		"Requeue", "DiscardOutbox", "AcceptObject", "SavesOf", "LastRefusal"}
 	root := filepath.Join("..", "..")
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -181,5 +205,32 @@ func TestOnlyThisModuleReadsIssues(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A save covers a refused one when it sets every field that one holds, whatever the
+// values; what names the record or says who wrote it when does not count (review O-06).
+func TestCoversFields(t *testing.T) {
+	const old = `{"trackedEntity":"TeAbcdefghi","updatedAt":"2026-11-01","attributes":[{"attribute":"first","value":"A"}]}`
+	for name, c := range map[string]struct {
+		save, old string
+		want      bool
+	}{
+		"same field":       {`{"attributes":[{"attribute":"first","value":"B"}]}`, old, true},
+		"more fields":      {`{"attributes":[{"attribute":"first"},{"attribute":"last","value":"B"}]}`, old, true},
+		"another field":    {`{"attributes":[{"attribute":"last","value":"B"}]}`, old, false},
+		"no attributes":    {`{"geometry":{}}`, old, false},
+		"status missing":   {`{"dataValues":[{"dataElement":"de","value":"1"}]}`, `{"status":"COMPLETED","dataValues":[{"dataElement":"de"}]}`, false},
+		"status there":     {`{"status":"ACTIVE","dataValues":[{"dataElement":"de","value":"1"}]}`, `{"status":"COMPLETED","dataValues":[{"dataElement":"de"}]}`, true},
+		"note missing":     {`{"status":"ACTIVE"}`, `{"status":"ACTIVE","notes":[{"note":"n1","value":"x"}]}`, false},
+		"entry without id": {`{"attributes":[{"attribute":"first"}]}`, `{"attributes":[{"value":"A"}]}`, false},
+	} {
+		var save, old tracker.M
+		if json.Unmarshal([]byte(c.save), &save) != nil || json.Unmarshal([]byte(c.old), &old) != nil {
+			t.Fatal(name)
+		}
+		if got := !Enters(Without(old, save)); got != c.want {
+			t.Errorf("%s: covered %v, want %v", name, got, c.want)
+		}
 	}
 }

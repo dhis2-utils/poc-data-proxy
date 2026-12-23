@@ -182,3 +182,57 @@ func TestSwapWaitsForHeldFile(t *testing.T) {
 	}
 	storeIs(t, h.live, "old", "after giving up")
 }
+
+// O-26: a marker that could not be deleted (Windows refuses while a virus scanner holds
+// it) meets a later start, after the old store went back in place or was removed. With
+// no previous store to go back to, the only store stays where it is.
+func TestStaleMarkerKeepsTheOnlyStore(t *testing.T) {
+	// A finished rollback: the old store is live, and the migrated copy removed.
+	h := newCrashHub(t, "rolledback")
+	removeStore(h.next)
+	if err := Recover(h.dir, h.live, "0.1.0"); err != nil {
+		t.Fatal(err)
+	}
+	storeIs(t, h.live, "old", "after a finished rollback")
+
+	// A confirmed upgrade whose release then fails to start (its port taken, say).
+	h = newCrashHub(t, "swapped")
+	if err := swapStore(h.live, h.next, h.prev); err != nil {
+		t.Fatal(err)
+	}
+	removeStore(h.prev)
+	if Unconfirmed(h.dir, "0.2.0") {
+		t.Error("a confirmed upgrade counts as unconfirmed: the hub takes no saves")
+	}
+	for i := range maxStarts + 2 {
+		if err := CountStart(h.dir, h.live, "0.2.0"); err != nil {
+			t.Fatalf("start %d: %v", i+1, err)
+		}
+	}
+	storeIs(t, h.live, "new", "after a confirmed upgrade")
+	if b, _ := os.ReadFile(h.exe); string(b) != "hub 0.2.0" {
+		t.Errorf("the binary is %q", b)
+	}
+	if err := Recover(h.dir, h.live, "0.1.0"); err != nil { // an older hub put back by hand
+		t.Fatal(err)
+	}
+	storeIs(t, h.live, "new", "with another release")
+
+	// The same with a rolled-back marker, met by the release it names.
+	h = newCrashHub(t, "rolledback")
+	removeStore(h.next)
+	if err := Recover(h.dir, h.live, "0.2.0"); err != nil {
+		t.Fatal(err)
+	}
+	storeIs(t, h.live, "old", "with the release installed by hand")
+
+	// The migrated copy half removed, its key file held: nothing takes its place.
+	h = newCrashHub(t, "rolledback")
+	for _, f := range storeFiles[1:] {
+		os.Remove(h.next + f)
+	}
+	if err := Recover(h.dir, h.live, "0.1.0"); err != nil {
+		t.Fatal(err)
+	}
+	storeIs(t, h.live, "old", "with half a migrated copy")
+}

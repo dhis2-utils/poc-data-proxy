@@ -17,7 +17,6 @@ func mustJSON(v any) []byte {
 	return b
 }
 
-// ReadBody reads a request body up to limit bytes.
 // ErrTooLarge is returned by ReadBody for a body over the limit.
 var ErrTooLarge = errors.New("request body too large")
 

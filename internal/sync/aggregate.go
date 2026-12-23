@@ -254,7 +254,7 @@ func (w *Worker) pullAggGroup(ctx context.Context, g *aggGroup, now time.Time, r
 }
 
 // fetchForm stores central's dataEntry/dataValues answer for a form. A form central
-// refuses to show (409: locked, or its "could not extract ResultSet" for expired
+// refuses to show (its own 409: locked, or its "could not extract ResultSet" for expired
 // periods nobody used) is stored as locked and empty.
 func (w *Worker) fetchForm(ctx context.Context, g *aggGroup, ds *aggregate.DataSet, k aggregate.FormKey, reg string) error {
 	h := w.H
@@ -267,15 +267,22 @@ func (w *Worker) fetchForm(ctx context.Context, g *aggGroup, ds *aggregate.DataS
 	if err != nil {
 		return err
 	}
-	b, _ := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if err != nil { // cut off: keep the form held, and go on with the cycle, as in getPage
+		h.Central.Failed(ctx, err)
+		return fmt.Errorf("dataEntry/dataValues: central's answer was cut off: %w", err)
+	}
+	herr := &central.HTTPError{Status: resp.StatusCode, Body: b}
 	switch {
-	case resp.StatusCode == http.StatusConflict:
+	case resp.StatusCode == http.StatusConflict && central.FromCentral(herr):
 		f := aggregate.EmptyForm()
 		f["lockStatus"] = aggregate.Locked
 		b, _ = json.Marshal(f)
 	case resp.StatusCode != http.StatusOK:
-		return &central.HTTPError{Status: resp.StatusCode, Body: b}
+		return herr
+	case !json.Valid(b): // a page on the way to central: keep the form held
+		return errors.New("dataEntry/dataValues: central's answer is not a form")
 	}
 	return h.Store.PutAggForm(&store.AggForm{Key: k.String(), DataSet: k.DataSet, Period: k.Period, OrgUnit: k.OrgUnit,
 		AOC: k.AOC, Body: b, Reg: reg, FetchedAt: store.Now()})
@@ -294,7 +301,7 @@ func (w *Worker) pushAggregate(ctx context.Context, e *store.OutboxEntry) (pushR
 	}
 	var ed aggregate.Edit
 	if err := json.Unmarshal(payload, &ed); err != nil {
-		return pushResult{}, h.Store.FinishOutbox(e.Seq, store.OutboxRejected, "corrupt payload: "+err.Error())
+		return pushResult{}, w.refuseDamaged(e, errUnreadable)
 	}
 	// Edits of one cell, and a form's completion after its edits, go in the order
 	// they were made: wait while an earlier one waits (its author must log in).
@@ -302,17 +309,27 @@ func (w *Worker) pushAggregate(ctx context.Context, e *store.OutboxEntry) (pushR
 	if ed.Op != aggregate.OpComplete {
 		order += "|" + ed.DataElement + "|" + ed.COC
 	}
-	if h.Store.EarlierPendingFor(e.Seq, order) {
-		return pushResult{}, nil
+	if on := h.Store.EarlierPendingSeqFor(e.Seq, []string{order}); on > 0 {
+		// Recorded, so that this entry does not count as one the push can send: that
+		// kept the hub answering instead of central for days (review O-14).
+		return pushResult{}, h.Store.DependOn(e.Seq, on)
 	}
-	if w.authorGone(e.UserID) {
-		why := refusal.Refused(tracker.NoLoginCode, tracker.NoLoginMessage)
+	// An error keeps the entry pending, as in reject.
+	refuse := func(code, message string) error {
+		if cur, err := h.Store.OutboxPayload(e.Seq); err != nil || !bytes.Equal(cur, payload) {
+			return err // replaced by a later edit meanwhile: push that one
+		}
+		why := refusal.Refused(code, message)
 		why.Edit = &ed
 		if err := h.Refusals.RefuseEdit(e.Seq, ed.CellKey(), store.OutboxAggregate, e.UserID, why); err != nil {
-			slog.Error("add issue", "err", err)
+			return fmt.Errorf("recording a refusal: %w", err)
 		}
+		slog.Warn("aggregate edit refused", "seq", e.Seq, "cell", ed.CellKey(), "code", code)
 		h.Store.MarkAggFormStale(ed.Form.String())
-		return pushResult{}, h.Store.FinishOutbox(e.Seq, store.OutboxRejected, tracker.NoLoginMessage)
+		return h.Store.FinishOutbox(e.Seq, store.OutboxRejected, refusalNote(message))
+	}
+	if w.authorGone(e.UserID) {
+		return pushResult{}, refuse(tracker.NoLoginCode, tracker.NoLoginMessage)
 	}
 	auth, err := h.UpstreamAuth(e.UserID)
 	if err != nil {
@@ -327,28 +344,13 @@ func (w *Worker) pushAggregate(ctx context.Context, e *store.OutboxEntry) (pushR
 	}
 	resp, err := h.Central.Do(ctx, method, path, body, auth, hdr)
 	if err != nil {
-		h.Store.NoteAttempt(e.Seq, err.Error())
-		return pushResult{stop: true}, err
+		return w.noAnswer(ctx, e, err.Error(), err, func() error { return refuse(tracker.NoAnswerCode, tracker.NoAnswerMessage) })
 	}
 	w.pushAnswered = true
-	rb, _ := io.ReadAll(resp.Body)
+	rb, rerr := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	switch {
-	case resp.StatusCode == http.StatusUnauthorized:
-		h.Store.SetNeedsLogin(e.UserID, true)
-		h.Store.NoteAttempt(e.Seq, "401 from central: needs online login")
-		return pushResult{userBlocked: true}, nil
-	case resp.StatusCode == http.StatusInternalServerError:
-		// As for tracker (push.go): central failing on this edit, not down. The
-		// entries after it go on (later edits of the cell wait: EarlierPendingFor),
-		// and after a day it is refused below, with an issue (review R-21).
-		if time.Since(h.Store.FailingSince(e.Seq)) < failingRefusedAfter {
-			h.Store.NoteAttempt(e.Seq, "central returned 500")
-			return pushResult{}, nil
-		}
-	case resp.StatusCode >= 500 || onTheWay(resp.StatusCode):
-		h.Store.NoteAttempt(e.Seq, fmt.Sprintf("central returned %d", resp.StatusCode))
-		return pushResult{stop: true}, nil
+	if res, done, err := w.noAnswerYet(ctx, e, resp.StatusCode, rb, rerr, refuse); done {
+		return res, err
 	}
 	var msg struct {
 		Message   string `json:"message"`
@@ -357,25 +359,62 @@ func (w *Worker) pushAggregate(ctx context.Context, e *store.OutboxEntry) (pushR
 	json.Unmarshal(rb, &msg)
 	// Clearing a value central never had (entered and cleared offline) is done.
 	gone := ed.Op == aggregate.OpDelete && resp.StatusCode == http.StatusConflict && strings.Contains(msg.Message, "does not exist")
-	if resp.StatusCode/100 == 2 || gone {
+	if (resp.StatusCode/100 == 2 && ofDHIS2(resp.StatusCode, rb)) || gone {
 		w.applyToStoredForm(&ed)
 		_, err := h.Store.FinishOutboxIfUnchanged(e.Seq, store.OutboxSynced, "", payload)
-		return pushResult{}, err
+		return pushResult{answered: true}, err
 	}
 	if msg.Message == "" {
 		msg.Message = fmt.Sprintf("central returned %d", resp.StatusCode)
 	}
-	if cur, err := h.Store.OutboxPayload(e.Seq); err != nil || !bytes.Equal(cur, payload) {
-		return pushResult{}, err // replaced by a later edit meanwhile: push that one
+	return pushResult{answered: true}, refuse(msg.ErrorCode, msg.Message)
+}
+
+// noAnswerYet handles an answer to a pushed aggregate edit or note that neither accepts
+// nor refuses it, as pushEntry does for tracker saves; refuse refuses the entry with a
+// code and a message. done reports that nothing is left to do for this push.
+func (w *Worker) noAnswerYet(ctx context.Context, e *store.OutboxEntry, status int, body []byte, rerr error,
+	refuse func(code, message string) error) (res pushResult, done bool, err error) {
+	h := w.H
+	note := fmt.Sprintf("central returned %d", status)
+	switch {
+	case status == http.StatusUnauthorized:
+		h.Store.SetNeedsLogin(e.UserID, true)
+		h.Store.NoteAttempt(e.Seq, "401 from central: needs online login")
+		return pushResult{userBlocked: true}, true, nil
+	case rerr != nil || status > 500 || status == http.StatusRequestTimeout:
+		if rerr != nil {
+			note += ", cut off: " + rerr.Error() // central may have taken it: sending it again is harmless
+		}
+		res, err = w.noAnswer(ctx, e, note, nil, func() error { return refuse(tracker.NoAnswerCode, tracker.NoAnswerMessage) })
+		return res, true, err
+	case onTheWay(status):
+		h.Store.NoteAttempt(e.Seq, note)
+		return pushResult{stop: true}, true, nil
+	case status == http.StatusInternalServerError || !ofDHIS2(status, body):
+		// A 500 is central failing on this entry, not down. A page that is not DHIS2's
+		// says nothing about the entry (review O-09). After a day of either, in which
+		// central answers other requests (failsOn), the caller refuses it with
+		// what came, as an issue (review R-21). The entries after it go on (later edits
+		// of the cell wait: EarlierPendingSeqFor), so their day runs at the same time: a
+		// form is an entry per cell, and a day for each in turn would hold up the saves
+		// after them for weeks.
+		others, refuse, err := w.failsOn(ctx, e, note)
+		if err != nil || !refuse {
+			return pushResult{stop: !others, answered: others}, true, err
+		}
 	}
-	why := refusal.Refused(msg.ErrorCode, msg.Message)
-	why.Edit = &ed
-	if err := h.Refusals.RefuseEdit(e.Seq, ed.CellKey(), store.OutboxAggregate, e.UserID, why); err != nil {
-		slog.Error("add issue", "err", err)
+	return pushResult{}, false, nil
+}
+
+// ofDHIS2 reports whether an answer to a pushed aggregate edit or note can be DHIS2's
+// own: accepted, with JSON or no body (as dataValues answers), or refused, with a web
+// message. A proxy's page is neither.
+func ofDHIS2(status int, body []byte) bool {
+	if status/100 == 2 {
+		return len(bytes.TrimSpace(body)) == 0 || json.Valid(body)
 	}
-	slog.Warn("aggregate edit refused", "seq", e.Seq, "cell", ed.CellKey(), "code", msg.ErrorCode)
-	h.Store.MarkAggFormStale(ed.Form.String())
-	return pushResult{}, h.Store.FinishOutbox(e.Seq, store.OutboxRejected, refusalNote(msg.Message))
+	return central.FromCentral(&central.HTTPError{Status: status, Body: body})
 }
 
 // refusalNote is the outbox entry's error for a refused aggregate edit, shown on the
@@ -383,8 +422,6 @@ func (w *Worker) pushAggregate(ctx context.Context, e *store.OutboxEntry) (pushR
 // entered), identifiers kept, as for tracker refusals (security review S7).
 func refusalNote(msg string) string { return tracker.Redact(msg) }
 
-// applyToStoredForm puts a pushed edit into the stored form, which no longer
-// overlays it once the entry left the outbox, and marks the form for fetching.
 // aggregateReplaced reports whether the cell a refused aggregate edit set has changed
 // on central since the edit was made, by the hub's copy of the form: resending the
 // edit would undo that change.
@@ -405,6 +442,8 @@ func (w *Worker) aggregateReplaced(is *refusal.Refusal) bool {
 	return centralTime(at) > ed.At
 }
 
+// applyToStoredForm puts a pushed edit into the stored form, which no longer
+// overlays it once the entry left the outbox, and marks the form for fetching.
 func (w *Worker) applyToStoredForm(ed *aggregate.Edit) {
 	h := w.H
 	f, err := h.Store.GetAggForm(ed.Form.String())

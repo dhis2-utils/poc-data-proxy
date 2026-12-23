@@ -154,7 +154,7 @@ func (u *UI) admin(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		sess := u.H.Sessions.FromCookie(r)
-		if sess == nil || sess.UserID == 0 {
+		if sess == nil || sess.UserID == 0 || u.Auth.MustLogInAgain(sess) { // or central refused them since (review O-22)
 			http.Redirect(w, r, "/hub/login", http.StatusFound)
 			return
 		}
@@ -215,8 +215,7 @@ func (u *UI) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	r.ParseForm()
 	req := auth.LoginRequest{Username: r.FormValue("username"), Password: r.FormValue("password")}
-	raw, _ := json.Marshal(req)
-	sess, _, f := u.Auth.LoginWeb(r.Context(), auth.Source(r), req, raw)
+	sess, _, f := u.Auth.LoginWeb(r.Context(), auth.Source(r), req)
 	if f != nil {
 		w.WriteHeader(f.Status)
 		u.render(w, "login", map[string]any{"Error": "Login failed (HTTP " + fmt.Sprint(f.Status) + ")"})
@@ -327,8 +326,6 @@ func (u *UI) handleAdmin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// aheadText is how far a device clock runs ahead, in hours or days.
-// behindText is how far the hub's clock is behind central's, "" when it is not.
 // lowDisk is where the hub's page warns about free space: the Facility Hub app's flag
 // on central ("under 2 GB free", apps/facility-hub/src/hubs/flags.ts), which comes
 // with the hourly heartbeat and so never shows while the hub is offline.
@@ -343,6 +340,7 @@ func diskText(free uint64, known bool) string {
 	return fmt.Sprintf("%.1f GB", float64(free)/1e9)
 }
 
+// behindText is how far the hub's clock is behind central's, "" when it is not.
 func behindText(d time.Duration) string {
 	if d <= 0 {
 		return ""
@@ -359,6 +357,7 @@ func hubAheadText(d time.Duration) string {
 	return behindText(d)
 }
 
+// aheadText is how far a device clock runs ahead, in hours or days.
 func aheadText(d time.Duration) string {
 	if h := d.Round(time.Hour).Hours(); h < 36 {
 		return fmt.Sprintf("%.0f h", max(h, 1))

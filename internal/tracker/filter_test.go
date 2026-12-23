@@ -193,7 +193,8 @@ func TestOrgUnitsWithScopeModeRefused(t *testing.T) {
 func FuzzFilters(f *testing.F) {
 	for _, c := range [][2]string{{"AttrAbcdefg:like:amin", "Amina"}, {"AttrAbcdefg:ge:1:le:5", "3"},
 		{"AttrAbcdefg:in:a;b,AttrAbcdefg:!null", "a,b"}, {"AttrAbcdefg:!eq:x/:y", "x:y"}, {"AttrAbcdefg:ew:%_\\", "a%_\\"},
-		{"AttrAbcdefg:eq:1e1", "10"}, {"AttrAbcdefg:null", ""}, {"AttrAbcdefg:sw:ÅS", "åsa"}} {
+		{"AttrAbcdefg:eq:1e1", "10"}, {"AttrAbcdefg:null", ""}, {"AttrAbcdefg:sw:ÅS", "åsa"},
+		{"AttrAbcdefg:like:\x00", "0"}, {"AttrAbcdefg:in:B", "\x00,B"}, {"AttrAbcdefg:in:", ""}, {"AttrAbcdefg:like:", ""}} {
 		f.Add(c[0], c[1], "createdAt:desc")
 	}
 	s := testStore(f)
@@ -204,6 +205,9 @@ func FuzzFilters(f *testing.F) {
 		}
 		createdOrder(order)
 		keyOrder(order, true)
+		if strings.ContainsRune(value, 0) {
+			return // refused when saved (ParsePayload)
+		}
 		fs, err := parseFilters(url.Values{"filter": {filter}})
 		if err != nil {
 			return
@@ -243,4 +247,37 @@ func FuzzFilters(f *testing.F) {
 			}
 		}
 	})
+}
+
+// A NUL character, a very long filter or very many of them are refused (400). SQLite
+// refused them before, and the client got error 500 with its text; what the limits let
+// through SQLite answers (review O-37).
+func TestFilterLimits(t *testing.T) {
+	f := newInputFixture(t)
+	f.cat.ValueTypes = map[string]string{inAttrA: "MULTI_TEXT"}
+	v := f.viewer()
+	for _, c := range []struct {
+		what, filter string
+		refused      bool
+	}{
+		{"NUL", inAttrName + ":eq:\x00", true},
+		{"NUL in like", inAttrName + ":like:a\x00b", true},
+		{"a pattern of 30000 wildcards", inAttrName + ":like:" + strings.Repeat("%", 30000), true},
+		{"a list of 40000 values", inAttrName + ":in:" + strings.Repeat("a;", 40000), true},
+		{"2000 filters", inAttrName + strings.Repeat(":eq:a", 2000), true},
+		{"the longest pattern", inAttrName + ":like:" + strings.Repeat("%", 8000), false},
+		{"the most filters", inAttrName + strings.Repeat(":eq:a", maxFilterTerms), false},
+		{"the most values", inAttrA + ":in:" + strings.TrimSuffix(strings.Repeat("a;", maxFilterTerms), ";"), false},
+		{"an empty pattern", inAttrName + ":like:", false},
+	} {
+		for coll, q := range map[string]url.Values{
+			"trackedEntities": {"program": {inProgA}, "orgUnits": {inOU}, "filter": {c.filter}},
+			"events":          {"program": {inProgA}, "orgUnit": {inOU}, "filterAttributes": {c.filter}},
+		} {
+			_, err := f.ix.Search(v, coll, q)
+			if c.refused && (err == nil || err.Status != 400) || !c.refused && err != nil {
+				t.Errorf("%s, %s: %v, refused should be %v", coll, c.what, err, c.refused)
+			}
+		}
+	}
 }

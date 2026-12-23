@@ -223,10 +223,7 @@ func TestPushRefusesAfterADayOfOtherAnswers(t *testing.T) {
 		t.Fatalf("%d refusals after the first 413 page", n)
 	}
 	// A day later, still the same answer.
-	day := time.Now().Add(-25 * time.Hour).UTC().Format(time.RFC3339)
-	if _, err := h.Store.DB().Exec(`UPDATE outbox SET failing_since = ? WHERE failing_since <> ''`, day); err != nil {
-		t.Fatal(err)
-	}
+	unansweredFor(e, 24*time.Hour)
 	e.sync()
 	if n := h.Store.CountOutbox(store.OutboxPending); n != 0 {
 		t.Fatalf("still pending after a day of 413 pages: %d", n)
@@ -264,10 +261,7 @@ func TestPushGoesOnPastAFailingImport(t *testing.T) {
 		t.Fatalf("%d refusals after the first 500", n)
 	}
 	// A day later, still 500.
-	day := time.Now().Add(-25 * time.Hour).UTC().Format(time.RFC3339)
-	if _, err := h.Store.DB().Exec(`UPDATE outbox SET failing_since = ? WHERE failing_since <> ''`, day); err != nil {
-		t.Fatal(err)
-	}
+	unansweredFor(e, 24*time.Hour)
 	e.sync()
 	if n := h.Store.CountOutbox(store.OutboxPending); n != 0 {
 		t.Fatalf("still pending after a day of 500s: %d", n)
@@ -351,10 +345,7 @@ func TestAggregatePushGoesOnPastAFailingEdit(t *testing.T) {
 	if n := h.Store.CountAggregatePending(); n != 1 {
 		t.Fatalf("aggregate edits pending after the 500: %d", n)
 	}
-	day := time.Now().Add(-25 * time.Hour).UTC().Format(time.RFC3339)
-	if _, err := h.Store.DB().Exec(`UPDATE outbox SET failing_since = ? WHERE failing_since <> ''`, day); err != nil {
-		t.Fatal(err)
-	}
+	unansweredFor(e, 24*time.Hour)
 	e.sync()
 	if n := h.Store.CountAggregatePending(); n != 0 {
 		t.Fatalf("still pending after a day of 500s: %d", n)

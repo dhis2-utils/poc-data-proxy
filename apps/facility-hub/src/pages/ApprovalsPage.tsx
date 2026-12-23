@@ -48,7 +48,9 @@ const Approvals = () => {
             </div>
         )
     }
-    if (error) {
+    // Read again in the background and failed: the page stays, with the approval under
+    // way or its result (review O-34).
+    if (error && !hubs) {
         return (
             <NoticeBox error title={i18n.t('Could not load the hubs')}>
                 {error.message}
@@ -59,6 +61,11 @@ const Approvals = () => {
     return (
         <div className={styles.page}>
             <h1 className={styles.title}>{i18n.t('Approvals')}</h1>
+            {error && (
+                <NoticeBox warning title={i18n.t('Could not refresh')}>
+                    {error.message}
+                </NoticeBox>
+            )}
             {!settings?.group && (
                 <NoticeBox title={i18n.t('Hub accounts not set up')}>
                     {i18n.t(

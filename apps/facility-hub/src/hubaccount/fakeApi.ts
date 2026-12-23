@@ -15,6 +15,8 @@ type User = {
     groups: string[]
 }
 
+type Access = { id: string; access: string }
+
 /**
  * An in-memory central for the approval tests: the endpoints an approval uses, behaving
  * as DHIS2 does (and as internal/fakecentral does for the hub's tests).
@@ -34,9 +36,49 @@ export class FakeApi implements Api {
     apiTokens = new Set<string>()
     // A path whose next request fails with this status (tests of failed steps).
     failNext: Record<string, number> = {}
+    // A path whose next request is lost with the connection.
+    cutNext = new Set<string>()
+    // Central's clock, as useApi reads it from its answers.
+    now?: () => Date
     // Run before the second GET of the registry entry (a change meanwhile).
     beforeReread?: () => void
     private registryReads = 0
+
+    /** Adds a user, in groups and with authorities. */
+    addUser(
+        id: string,
+        {
+            username = id,
+            groups = [],
+            authorities = [],
+        }: { username?: string; groups?: string[]; authorities?: string[] } = {}
+    ) {
+        this.roleAuthorities[`role-${id}`] = authorities
+        this.users[id] = {
+            id,
+            username,
+            password: 'p',
+            disabled: false,
+            organisationUnits: ['F1'],
+            dataViewOrganisationUnits: [],
+            teiSearchOrganisationUnits: [],
+            roles: [`role-${id}`],
+            groups,
+        }
+    }
+
+    /** Shares an entry as writeAdminEntry does: read by all, written by managers. */
+    protect(ns: string, key: string, managers?: string) {
+        this.sharing[`meta-${ns}-${key}`] = {
+            object: {
+                publicAccess: 'r-------',
+                userAccesses: [],
+                userGroupAccesses: managers
+                    ? [{ id: managers, access: 'rw------' }]
+                    : [],
+            },
+        }
+    }
 
     entry(ns: string, key: string) {
         return this.store[ns]?.[key] as Record<string, unknown> | undefined
@@ -49,6 +91,9 @@ export class FakeApi implements Api {
         if (fail) {
             delete this.failNext[`${method} ${p}`]
             throw new ApiError(fail, 'failing as asked')
+        }
+        if (this.cutNext.delete(`${method} ${p}`)) {
+            throw new TypeError('Failed to fetch')
         }
         const list = /^\/dataStore\/([^/]+)$/.exec(p)
         if (list && method === 'GET') {
@@ -76,7 +121,13 @@ export class FakeApi implements Api {
                 const owner = this.creators[`${ns}/${k}`] ?? this.me
                 // Public access as 2.42 reports it: read and write until sharing sets it.
                 const shared = this.sharing[`meta-${ns}-${k}`] as
-                    | { object: { publicAccess: string } }
+                    | {
+                          object: {
+                              publicAccess: string
+                              userAccesses?: Access[]
+                              userGroupAccesses?: Access[]
+                          }
+                      }
                     | undefined
                 return {
                     id: `meta-${ns}-${k}`,
@@ -84,6 +135,17 @@ export class FakeApi implements Api {
                     sharing: {
                         owner,
                         public: shared?.object.publicAccess ?? 'rw------',
+                        users: Object.fromEntries(
+                            (shared?.object.userAccesses ?? []).map((u) => [
+                                u.id,
+                                u,
+                            ])
+                        ),
+                        userGroups: Object.fromEntries(
+                            (shared?.object.userGroupAccesses ?? []).map(
+                                (g) => [g.id, g]
+                            )
+                        ),
                     },
                 }
             }
@@ -205,6 +267,18 @@ export class FakeApi implements Api {
             return {}
         }
         m = /^\/users\/(\w+)$/.exec(p)
+        if (m && method === 'GET') {
+            const u = this.users[m[1]]
+            if (!u) {
+                throw new ApiError(404, 'no such user')
+            }
+            return {
+                userRoles: u.roles.map((id) => ({
+                    authorities: this.roleAuthorities[id] ?? [],
+                })),
+                userGroups: u.groups.map((id) => ({ id })),
+            }
+        }
         if (m && method === 'PATCH') {
             const u = this.users[m[1]]
             if (!u) {

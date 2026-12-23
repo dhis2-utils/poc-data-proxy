@@ -86,3 +86,23 @@ func TestDamageSeenBySyncShowsOnPage(t *testing.T) {
 		t.Fatalf("page after the damage: %d\n%s", st, p)
 	}
 }
+
+// One refusal whose stored reason the disk damaged does not hide the others (review O-15).
+func TestDamagedReasonHidesNoRefusal(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	a := e.web("nurse_a")
+	a.login()
+	e.offline()
+	e.central.Seed("OtherTe0099", "OtherEn0099", "Other", "NAT-9090", nil)
+	a.json("POST", postSync, newPatient("DmgTe000001", "DmgEn000001", "First", "NAT-9090", nil), 200)
+	e.online()
+	e.sync()
+	h := e.app.Hub
+	if _, err := h.Store.DB().Exec(`UPDATE issues SET error_enc = randomblob(80) WHERE id = (SELECT min(id) FROM issues)`); err != nil {
+		t.Fatal(err)
+	}
+	if open, err := h.Refusals.Open(); err != nil || len(open.All) != 2 { // the person and the enrollment
+		t.Errorf("open refusals %+v %v, want 2", open, err)
+	}
+}

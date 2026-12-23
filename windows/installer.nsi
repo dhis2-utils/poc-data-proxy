@@ -15,6 +15,8 @@ Unicode true
 !define ACCOUNT "NT SERVICE\DHIS2FacilityHub"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\DHIS2FacilityHub"
 !define HOSTSMARK "# DHIS2 Facility Hub"
+; Below, Windows' own tools have their full path ($SYSDIR): by bare name, a program of that name next to the
+; installer (a Downloads folder) would run first, as administrator (review O-38).
 
 Name "${NAME}"
 OutFile "${OUTFILE}"
@@ -105,7 +107,7 @@ FunctionEnd
 ; The service's own account is added once the service exists.
 Function TakeOverDataDir
   ${If} ${FileExists} "$DataDir\*.*"
-    nsExec::ExecToStack `powershell -NoProfile -NonInteractive -Command "(Get-Acl -LiteralPath '$DataDir').GetOwner([System.Security.Principal.SecurityIdentifier]).Value"`
+    nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "(Get-Acl -LiteralPath '$DataDir').GetOwner([System.Security.Principal.SecurityIdentifier]).Value"`
     Pop $0
     Pop $1
     ; No owner read (PowerShell failed or crashed): stop, nothing changed. Taken for a
@@ -130,14 +132,14 @@ Function TakeOverDataDir
     ${EndIf}
   ${EndIf}
   CreateDirectory "$DataDir"
-  nsExec::ExecToLog 'icacls "$DataDir" /setowner *S-1-5-32-544 /T /C /Q'
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$DataDir" /setowner *S-1-5-32-544 /T /C /Q'
   Pop $0
   ; The folder's own access list, not recursive: with /T, /inheritance:r strips each
   ; file's inherited entries while (OI)(CI) grants do not apply to files, leaving them
   ; with empty access lists (CI, 2026-10-20). Everything under it inherits instead.
-  nsExec::ExecToLog 'icacls "$DataDir" /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" /C /Q'
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$DataDir" /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" /C /Q'
   Pop $0
-  nsExec::ExecToLog 'icacls "$DataDir\*" /reset /T /C /Q'
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$DataDir\*" /reset /T /C /Q'
   Pop $0
 FunctionEnd
 
@@ -207,14 +209,14 @@ Section "!The hub" SecHub
   ; program no rule names onto the network: every fresh install showed that prompt,
   ; for this temporary copy (the same run, R7 and R10). A rule naming it, removed
   ; again after, keeps the prompt away; the hub's own rules follow below.
-  !insertmacro Run 'netsh advfirewall firewall add rule name="${NAME} (installer)" dir=in action=block program="$PLUGINSDIR\hub-new.exe" profile=any'
+  !insertmacro Run '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="${NAME} (installer)" dir=in action=block program="$PLUGINSDIR\hub-new.exe" profile=any'
   !insertmacro Run '"$PLUGINSDIR\hub-new.exe" init -data "$DataDir"'
   StrCpy $7 $0
-  !insertmacro Run 'netsh advfirewall firewall delete rule name="${NAME} (installer)"'
+  !insertmacro Run '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${NAME} (installer)"'
   ${If} $7 != 0
     ; For example data sealed by a TPM this PC no longer opens: hub init says so.
     MessageBox MB_ICONSTOP "The hub could not prepare its data folder ($7): $DataDir\install.log says why." /SD IDOK
-    !insertmacro Run 'sc start ${SERVICE}' ; as it was: its start page says what is wrong
+    !insertmacro Run '"$SYSDIR\sc.exe" start ${SERVICE}' ; as it was: its start page says what is wrong
     FileClose $LogFile
     Abort
   ${EndIf}
@@ -237,28 +239,28 @@ Section "!The hub" SecHub
   ${EndIf}
 
   ; Trust the hub's authority on this PC, and dhis2.local is this PC.
-  !insertmacro Run 'certutil -f -addstore Root "$DataDir\ca.crt"'
+  !insertmacro Run '"$SYSDIR\certutil.exe" -f -addstore Root "$DataDir\ca.crt"'
   Call AddHostsLine
   ; Devices on the network reach the hub: its two ports and mDNS (dhis2.local). Any
   ; profile (a facility's network is often "Public"), but only from the PC's own
   ; subnets, never from beyond a router.
-  !insertmacro Run 'netsh advfirewall firewall delete rule name="${NAME}"'
-  !insertmacro Run 'netsh advfirewall firewall add rule name="${NAME}" dir=in action=allow program="$HubExe" protocol=TCP localport=$4,$5 remoteip=localsubnet profile=any'
-  !insertmacro Run 'netsh advfirewall firewall add rule name="${NAME}" dir=in action=allow program="$HubExe" protocol=UDP localport=5353 remoteip=localsubnet profile=any'
+  !insertmacro Run '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${NAME}"'
+  !insertmacro Run '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="${NAME}" dir=in action=allow program="$HubExe" protocol=TCP localport=$4,$5 remoteip=localsubnet profile=any'
+  !insertmacro Run '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="${NAME}" dir=in action=allow program="$HubExe" protocol=UDP localport=5353 remoteip=localsubnet profile=any'
   ; The service, its account's rights on the data folder (and no one else's), then start.
-  !insertmacro Run 'sc query ${SERVICE}'
+  !insertmacro Run '"$SYSDIR\sc.exe" query ${SERVICE}'
   ${If} $0 != 0
     !insertmacro Run '"$PLUGINSDIR\hub-new.exe" service install -config "$DataDir\hub.yaml" -exe "$HubExe" -nostart'
   ${EndIf}
-  !insertmacro Run 'icacls "$DataDir" /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "${ACCOUNT}:(OI)(CI)M" /Q'
-  !insertmacro Run 'icacls "$DataDir\*" /reset /T /C /Q'
+  !insertmacro Run '"$SYSDIR\icacls.exe" "$DataDir" /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "${ACCOUNT}:(OI)(CI)M" /Q'
+  !insertmacro Run '"$SYSDIR\icacls.exe" "$DataDir\*" /reset /T /C /Q'
   ; The settings for installers and checks, and the authority devices install, are
   ; public: readable by every user of the PC (nothing secret in either).
-  !insertmacro Run 'icacls "$DataDir\install.ini" /grant "*S-1-5-32-545:R"'
-  !insertmacro Run 'icacls "$DataDir\ca.crt" /grant "*S-1-5-32-545:R"'
-  !insertmacro Run 'sc start ${SERVICE}'
+  !insertmacro Run '"$SYSDIR\icacls.exe" "$DataDir\install.ini" /grant "*S-1-5-32-545:R"'
+  !insertmacro Run '"$SYSDIR\icacls.exe" "$DataDir\ca.crt" /grant "*S-1-5-32-545:R"'
+  !insertmacro Run '"$SYSDIR\sc.exe" start ${SERVICE}'
   Sleep 3000
-  !insertmacro Run 'sc query ${SERVICE}'
+  !insertmacro Run '"$SYSDIR\sc.exe" query ${SERVICE}'
 
   ; The shortcut opens the hub at the address every device uses.
   WriteINIStr "$DESKTOP\${NAME}.url" "InternetShortcut" "URL" "$Url"
@@ -276,22 +278,22 @@ Section "!The hub" SecHub
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoModify" 1
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoRepair" 1
   FileClose $LogFile
-  nsExec::Exec 'icacls "$DataDir\install.log" /grant "*S-1-5-32-545:R"'
+  nsExec::Exec '"$SYSDIR\icacls.exe" "$DataDir\install.log" /grant "*S-1-5-32-545:R"'
   Pop $0
 SectionEnd
 
 Section "Keep this PC awake while plugged in" SecAwake
   ; The hub cannot serve devices while the PC sleeps.
-  nsExec::Exec 'powercfg /change standby-timeout-ac 0'
+  nsExec::Exec '"$SYSDIR\powercfg.exe" /change standby-timeout-ac 0'
   Pop $0
-  nsExec::Exec 'powercfg /change hibernate-timeout-ac 0'
+  nsExec::Exec '"$SYSDIR\powercfg.exe" /change hibernate-timeout-ac 0'
   Pop $0
 SectionEnd
 
 Section "Ask Microsoft Defender to skip the hub's data" SecDefender
   ; Scanning the database while the hub writes slows and can lock it. Best effort:
   ; other antivirus needs the same exclusion by hand (docs/WINDOWS-INSTALL.md).
-  nsExec::Exec `powershell -NoProfile -NonInteractive -Command "Add-MpPreference -ExclusionPath '$DataDir'"`
+  nsExec::Exec `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Add-MpPreference -ExclusionPath '$DataDir'"`
   Pop $0
 SectionEnd
 
@@ -329,16 +331,16 @@ Section "un.The hub" UnSecHub
   ; (kept unless removed below) and go to central with the next hub installed here.
   ; Windows' own tools, not the installed hub.exe, which the service's account may
   ; change while this runs elevated (review R-27). Stop-Service waits for the stop.
-  nsExec::ExecToLog `powershell -NoProfile -NonInteractive -Command "Stop-Service -Name '${SERVICE}' -ErrorAction SilentlyContinue"`
+  nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Stop-Service -Name '${SERVICE}' -ErrorAction SilentlyContinue"`
   Pop $0
-  nsExec::ExecToLog 'sc delete ${SERVICE}'
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" delete ${SERVICE}'
   Pop $0
-  nsExec::Exec 'netsh advfirewall firewall delete rule name="${NAME}"'
+  nsExec::Exec '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${NAME}"'
   Pop $0
   ; Else any user could recreate the folder and hide files where Defender does not look.
   ; Checked, and tried once more: Defender may be starting or have crashed (the Windows
   ; VM, 2026-11-20, left the exclusion with nothing said).
-  StrCpy $R0 `powershell -NoProfile -NonInteractive -Command "$$x = '$DataDir'; if ((Get-MpPreference -ErrorAction Stop).ExclusionPath -contains $$x) { Remove-MpPreference -ExclusionPath $$x -ErrorAction Stop; if ((Get-MpPreference -ErrorAction Stop).ExclusionPath -contains $$x) { exit 1 } }"`
+  StrCpy $R0 `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$x = '$DataDir'; if ((Get-MpPreference -ErrorAction Stop).ExclusionPath -contains $$x) { Remove-MpPreference -ExclusionPath $$x -ErrorAction Stop; if ((Get-MpPreference -ErrorAction Stop).ExclusionPath -contains $$x) { exit 1 } }"`
   nsExec::Exec $R0
   Pop $0
   ${If} $0 != 0
@@ -357,7 +359,7 @@ Section "un.The hub" UnSecHub
     ${EndIf}
     MessageBox MB_ICONEXCLAMATION "Could not confirm that Microsoft Defender no longer skips $DataDir. If Defender is on, remove that exclusion in Windows Security › Virus & threat protection › Exclusions." /SD IDOK
   ${EndIf}
-  nsExec::Exec 'certutil -delstore Root "$CAName"'
+  nsExec::Exec '"$SYSDIR\certutil.exe" -delstore Root "$CAName"'
   Pop $0
   Call un.RemoveHostsLine
   Delete "$DESKTOP\${NAME}.url"

@@ -69,4 +69,19 @@ describe('apiFor', () => {
         expect((err as ApiError).status).toBe(409)
         expect((err as ApiError).message).toBe('409 exists')
     })
+
+    // Hubs refuse an instruction dated ahead of central's clock (review O-31).
+    it("tells the time by central's clock", async () => {
+        const res = answer(200, '{}')
+        ;(res.headers as unknown as Map<string, string>).set(
+            'Date',
+            'Tue, 22 Dec 2026 08:00:00 GMT'
+        )
+        mockFetch(res)
+        const api = apiFor('https://central')
+        await api.request('GET', '/me')
+        const t = api.now!().getTime() - Date.parse('2026-12-22T08:00:00Z')
+        expect(t).toBeGreaterThanOrEqual(0)
+        expect(t).toBeLessThan(5000)
+    })
 })

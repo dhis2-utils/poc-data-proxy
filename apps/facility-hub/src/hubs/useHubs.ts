@@ -1,8 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useMemo } from 'react'
-import { writeAdminEntry } from './adminEntry'
+import { readAccounts, writeAdminEntry } from './adminEntry'
 import { Flag, flags, Heartbeat, uid, visible } from './flags'
-import { Registry, retiredEntry } from './registry'
+import { cleanRegistry, Registry, retiredEntry } from './registry'
 import { listNamespace, useApi } from '@/api/useApi'
 import { useMe } from '@/hooks/useMe'
 import { Api, getOrNull } from '@/hubaccount/api'
@@ -52,7 +52,7 @@ export const useHubs = () => {
         enabled: !!me,
         staleTime: 60e3,
         queryFn: async () => {
-            const [registry, status] = await Promise.all([
+            const [entries, status] = await Promise.all([
                 listNamespace<Registry>(api, 'facility-hub-registry', '.'),
                 listNamespace<Heartbeat>(
                     api,
@@ -60,6 +60,10 @@ export const useHubs = () => {
                     listFields
                 ),
             ])
+            const registry = entries.map((e) => ({
+                key: e.key,
+                value: cleanRegistry(e.value),
+            }))
             const beats = new Map(status.map((s) => [s.key, s.value]))
             const ids = [
                 ...new Set(
@@ -205,15 +209,20 @@ const adminEntryQuery = <T>(
 ) => ({
     queryKey: ['adminEntry', namespace, key],
     queryFn: () =>
-        getOrNull<T>(api, `/dataStore/${namespace}/${encodeURIComponent(key)}`),
+        namespace === 'facility-hub-admin' && key === 'accounts'
+            ? readAccounts<T>(api)
+            : getOrNull<T>(
+                  api,
+                  `/dataStore/${namespace}/${encodeURIComponent(key)}`
+              ),
 })
 
 /**
  * An entry of facility-hub-admin (accounts, central-move, release) or facility-hub-config
  * (the country's settings for every hub: retention, aggregate, tokens): its value, or
- * null if it is not set; save, which writes it as writeAdminEntry does; and update, which
- * writes a change to the entry as it is now, then runs afterWrite(written, latest) before
- * the entry is read again. Every entry
+ * null if it is not set; and update, which writes a change to the entry as it is now, as
+ * writeAdminEntry does, then runs afterWrite(written, latest) before the entry is read
+ * again. Every entry
  * but accounts is writable by the hub managers group that accounts names; accounts
  * itself is written by superusers only.
  */
@@ -230,32 +239,30 @@ export const useAdminEntry = <T>(
         adminEntryQuery<AccountsSettings>(api, 'facility-hub-admin', 'accounts')
     )
     const shared = !(namespace === 'facility-hub-admin' && key === 'accounts')
-    const save = useMutation(
-        (value: T) =>
-            writeAdminEntry(api, {
-                namespace,
-                key,
-                value,
-                managers: shared ? accounts.data?.managers : undefined,
-            }),
-        { onSuccess: () => client.invalidateQueries(entry.queryKey) }
-    )
+    // Read first if the page has not yet: written without it, the entry would be closed
+    // to the hub managers.
+    const managers = async () =>
+        shared
+            ? (
+                  accounts.data ??
+                  (await accounts.refetch({ throwOnError: true })).data
+              )?.managers
+            : undefined
     // Writes change(the entry as central has it now), so that a write based on what
     // the page showed does not undo another manager's change made since. change may
     // throw to refuse; the entry is read again either way.
     const update = useMutation(
         async (change: (latest: T | null) => T) => {
-            const latest = await entry.queryFn()
-            const value = change(latest)
-            await writeAdminEntry(api, {
+            const { written, latest } = await writeAdminEntry<T>(api, {
                 namespace,
                 key,
-                value,
-                managers: shared ? accounts.data?.managers : undefined,
+                value: change,
+                managers: await managers(),
             })
             // Inside the mutation, so that the page shows the entry as saved only once
             // this is done too (a person, or a test, leaving then does not cut it off).
-            await afterWrite?.(value, latest)
+            await afterWrite?.(written, latest)
+            return written
         },
         { onSettled: () => client.invalidateQueries(entry.queryKey) }
     )
@@ -263,7 +270,6 @@ export const useAdminEntry = <T>(
         value: query.data,
         isLoading: query.isLoading,
         error: query.error as Error | null,
-        save,
         update,
     }
 }

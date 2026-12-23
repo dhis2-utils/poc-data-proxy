@@ -42,7 +42,7 @@ def main():
         # Central's answers only: the version page also asks GitHub for releases.
         page.on("response", lambda resp: resp.status >= 400 and resp.status != 404
                 and resp.url.startswith(CENTRAL)
-                and R["failed"].append({"status": resp.status, "url": resp.url[len(CENTRAL):][:200]}))
+                and R["failed"].append({"method": resp.request.method, "status": resp.status, "url": resp.url[len(CENTRAL):][:200]}))
         try:
             run(page)
         except Exception as e:  # report, do not crash: the Go test reads the JSON

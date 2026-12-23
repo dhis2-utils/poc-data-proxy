@@ -721,3 +721,90 @@ func TestResetDropsTokensAndStickFolder(t *testing.T) {
 		t.Fatalf("the old hub's folder stays on the stick: %v", err)
 	}
 }
+
+// O-36: a user who now manages users on central loses their key slot, on the disk and
+// on the stick (R-25: no such account has one on any hub).
+func TestNewUserAdministratorLosesKeySlot(t *testing.T) {
+	for _, tpm := range []bool{false, true} {
+		e, usb := stickEnv(t, false)
+		if tpm {
+			e.stop()
+			e.device = devkey.NewFake()
+			e.start()
+		}
+		e.setup()
+		e.web("nurse_a").login()
+		e.app.Stick.Tick(context.Background())
+		keys, _ := filepath.Glob(filepath.Join(usb, "facility-hub", "*", "keys.db"))
+		if len(keys) != 1 {
+			t.Fatalf("key files on the stick: %v", keys)
+		}
+		if _, err := store.UnwrapFromKeyFile(keys[0], "nurse_a", fc.Password); err != nil {
+			t.Fatalf("no slot on the stick to begin with: %v", err)
+		}
+		e.central.Users["nurse_a"].Authorities = []string{"M_dhis-web-capture", "F_USER_ADD"}
+		e.web("nurse_a").login()
+		e.app.Stick.Tick(context.Background())
+		if u, _ := e.app.Hub.Store.UserByName("nurse_a"); len(u.WrappedDK) > 0 {
+			t.Errorf("tpm %v: the key slot stays on the disk", tpm)
+		}
+		if _, err := store.UnwrapFromKeyFile(keys[0], "nurse_a", fc.Password); err == nil {
+			t.Errorf("tpm %v: the key slot stays on the stick", tpm)
+		}
+		// Without the authority again, they get a slot at their next online login.
+		e.central.Users["nurse_a"].Authorities = nil
+		e.web("nurse_a").login()
+		e.offline()
+		e.web("nurse_a").login()
+	}
+}
+
+// O-36: the last key that opens an active hub stays, whoever has it, and still unlocks
+// it at an online login, so other staff can log in and get their own. Then it goes.
+func TestLastKeySlotStaysWithNewUserAdministrator(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	admin := e.central.Users["hub_admin"]
+	admin.Authorities = []string{"F_USER_ADD"}
+	e.web("hub_admin").login()
+	u, _ := e.app.Hub.Store.UserByName("hub_admin")
+	if len(u.WrappedDK) == 0 {
+		t.Fatal("the last key that opens the hub was removed")
+	}
+	if u.HasPAT || !u.NeedsLogin {
+		t.Errorf("token kept %v, needs login %v", u.HasPAT, u.NeedsLogin)
+	}
+	e.stop()
+	e.start()
+	e.web("hub_admin").login()
+	if !e.app.Hub.Unlocked() {
+		t.Fatal("the last key does not unlock the hub")
+	}
+	e.web("nurse_a").login()
+	e.web("hub_admin").login()
+	if u, _ := e.app.Hub.Store.UserByName("hub_admin"); len(u.WrappedDK) > 0 {
+		t.Error("the slot stays although a colleague can open the hub")
+	}
+}
+
+// O-36: a slot whose user must log in online first opens no hub offline, so it does not
+// count as the other key that lets one go.
+func TestLastKeySlotThatOpensOfflineStays(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	e.web("nurse_a").login()
+	s := e.app.Hub.Store
+	nurse, _ := s.UserByName("nurse_a")
+	admin, _ := s.UserByName("hub_admin")
+	if len(nurse.WrappedDK) == 0 || len(admin.WrappedDK) == 0 {
+		t.Fatal("both have a key slot to begin with")
+	}
+	s.SetNeedsLogin(nurse.ID, true)
+	if gone, err := s.DropKeySlot(admin.ID); gone || err != nil {
+		t.Errorf("the only slot that opens the hub offline was dropped: %v %v", gone, err)
+	}
+	s.SetNeedsLogin(nurse.ID, false)
+	if gone, err := s.DropKeySlot(admin.ID); !gone || err != nil {
+		t.Errorf("the slot stays although a colleague can open the hub: %v %v", gone, err)
+	}
+}

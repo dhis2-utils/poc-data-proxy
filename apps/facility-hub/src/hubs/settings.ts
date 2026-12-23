@@ -35,6 +35,55 @@ export const metadataReloadValue = (
     stored?: MetadataReload | null
 ): MetadataReload => ({ ...stored, at: now.toISOString() })
 
+/**
+ * facility-hub-config/overwrites: off stops the hubs' count of offline saves that
+ * replaced a newer change on central (core/overwrites.go). Missing: they count.
+ */
+export type OverwriteCount = { off?: boolean; [field: string]: unknown }
+
+export const overwritesValue = (
+    count: boolean,
+    stored?: OverwriteCount | null
+): OverwriteCount => ({ ...stored, off: !count })
+
+const isMap = (v: unknown): v is Record<string, unknown> =>
+    v !== null && typeof v === 'object' && !Array.isArray(v)
+
+/**
+ * latest, the setting as central has it now, with what the user changed: the
+ * difference between base, as the page showed it, and edited. Maps (months by
+ * programme) are merged row by row and lists (programmes) item by item, so a save does
+ * not undo what another manager changed meanwhile (review O-32).
+ */
+export const mergeEdits = <T extends Record<string, unknown>>(
+    base: T,
+    edited: T,
+    latest: T
+): T => {
+    const out: Record<string, unknown> = { ...latest }
+    for (const k of new Set([...Object.keys(base), ...Object.keys(edited)])) {
+        const [b, e, l] = [base[k], edited[k], latest[k]]
+        if (JSON.stringify(b) === JSON.stringify(e)) {
+            continue
+        }
+        if (isMap(e)) {
+            out[k] = mergeEdits(isMap(b) ? b : {}, e, isMap(l) ? l : {})
+        } else if (Array.isArray(e)) {
+            const before = Array.isArray(b) ? b : []
+            const now = Array.isArray(l) ? l : []
+            out[k] = [
+                ...now.filter((x) => e.includes(x) || !before.includes(x)),
+                ...e.filter((x) => !before.includes(x) && !now.includes(x)),
+            ].sort()
+        } else if (e === undefined) {
+            delete out[k]
+        } else {
+            out[k] = e
+        }
+    }
+    return out as T
+}
+
 /** facility-hub-config/aggregate: periods kept, the current one included (0: the default). */
 export type AggregateRetention = {
     retentionPeriods?: number

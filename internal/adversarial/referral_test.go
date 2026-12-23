@@ -170,7 +170,7 @@ func TestC10OneTimeReferral(t *testing.T) {
 		ref string
 		saw int
 	}{{a, refA, 200}, {z, refZ, stZ}} {
-		n := s.referredEvents(r.pr.Enrollment, openTo, m.Sibling.ID)
+		n := s.referredEvents(open.ID, r.pr.Enrollment, openTo, m.Sibling.ID)
 		want := 0
 		if r.saw == 200 {
 			want = 1
@@ -272,12 +272,13 @@ func (s *scene) referralType(from, to string, rels *[]string) string {
 }
 
 // referredEvents counts the events on central in an enrollment's stage at an org unit.
-func (s *scene) referredEvents(enrollment, stage, ou string) int {
+// The program goes with the enrollment: 2.43 answers 400 without it.
+func (s *scene) referredEvents(program, enrollment, stage, ou string) int {
 	s.t.Helper()
 	var evs struct {
 		Events []struct{ ProgramStage, OrgUnit string } `json:"events"`
 	}
-	if err := s.Central.JSON("GET", "/api/tracker/events?"+url.Values{"enrollments": {enrollment},
+	if err := s.Central.JSON("GET", "/api/tracker/events?"+url.Values{"program": {program}, "enrollments": {enrollment},
 		"fields": {"programStage,orgUnit"}, "paging": {"false"}}.Encode(), nil, &evs); err != nil {
 		s.t.Fatal(err)
 	}

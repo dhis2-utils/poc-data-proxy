@@ -160,6 +160,13 @@ func checkParams(collection string, q url.Values) *APIError {
 	return nil
 }
 
+// orderKey is the field of one key of an order parameter ("field:dir"), and whether it
+// descends.
+func orderKey(p string) (field string, desc bool) {
+	f, dir, _ := strings.Cut(p, ":")
+	return strings.TrimSpace(f), strings.EqualFold(strings.TrimSpace(dir), "desc")
+}
+
 func splitList(s string) []string {
 	var out []string
 	for _, p := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ';' }) {
@@ -308,21 +315,23 @@ func splitUnescaped(s string, sep byte) []string {
 func attrValues(m M, listKey, idKey string) map[string]string {
 	out := map[string]string{}
 	for _, a := range list(m, listKey) {
-		out[Str(a, idKey)] = fmt.Sprint(a["value"])
+		out[Str(a, idKey)] = valueText(a["value"])
 	}
 	return out
 }
 
-// sortItems applies "order=field:dir,field:dir" to objects.
-func sortObjs(objs []*Obj, order string, attrKey func(*Obj, string) string) {
+// sortObjs applies "order=field:dir,field:dir" to objects. keyOf gives the sort value
+// of a field that is not a plain one of the object itself (a value, or a field of the
+// enrollment or person), and false for the others; nil when there are none.
+func sortObjs(objs []*Obj, order string, keyOf func(o *Obj, field string) (string, bool)) {
 	type key struct {
 		field string
 		desc  bool
 	}
 	var keys []key
 	for _, p := range splitList(order) {
-		f, dir, _ := strings.Cut(p, ":")
-		keys = append(keys, key{f, strings.EqualFold(dir, "desc")})
+		f, desc := orderKey(p)
+		keys = append(keys, key{f, desc})
 	}
 	if len(keys) == 0 {
 		keys = []key{{"createdAt", false}}
@@ -345,14 +354,17 @@ func sortObjs(objs []*Obj, order string, attrKey func(*Obj, string) string) {
 	for i, o := range objs {
 		vals := make([]string, len(keys))
 		for j, k := range keys {
-			switch {
-			case k.field == "uid":
+			if k.field == "uid" {
 				vals[j] = o.UID
-			case valueOrder(k.field) && attrKey != nil:
-				vals[j] = attrKey(o, k.field)
-			default:
-				vals[j] = Str(o.Data, k.field)
+				continue
 			}
+			if keyOf != nil {
+				if val, ok := keyOf(o, k.field); ok {
+					vals[j] = val
+					continue
+				}
+			}
+			vals[j] = valueText(o.Data[k.field]) // "false" before "true", as central
 		}
 		rows[i] = row{o, vals}
 	}
@@ -398,7 +410,7 @@ func (ix *Index) visible(v *Viewer, objs []*Obj) []*Obj {
 func (ix *Index) visibleWith(v *Viewer, bm bitmap, o *Obj) bool {
 	if o.Origin == store.OriginCentral {
 		return v.Access != nil && o.OwnerOrgUnit == v.Facility && (!o.Deleted || v.IncludeDeleted) && !o.Stub &&
-			bm.has(o.Slot) && accessAllows(v, o)
+			bm.has(o.Slot) && ix.accessAllows(v, o)
 	}
 	return ix.CanRead(v, o)
 }
@@ -483,6 +495,99 @@ func (ix *Index) newestAttributes(v *Viewer, o *Obj, enrs []*Obj) []any {
 	return out
 }
 
+// readableOwners are the entries of a stored programOwners list this answer may show:
+// the programs the user may read, and with a program only that one, as central does
+// (DHIS2-22370). The hub keeps one list per person, from every user's reads, and
+// naming a program tells that the person is in it.
+func readableOwners(v *Viewer, list any, program string) []any {
+	out := []any{}
+	for _, x := range anyList(list) {
+		p := Str(asM(x), "program")
+		if p != "" && programReadable(v, p) && (program == "" || p == program) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// RenderRelationship renders a relationship. The hub keeps its ends as central gave
+// them to whoever read it last, so each is cut to what this user may read (renderEnd).
+func (ix *Index) RenderRelationship(v *Viewer, o *Obj) M {
+	d := shallow(ix.fullFor(v, o))
+	for _, side := range []string{"from", "to"} {
+		end := asM(d[side])
+		if end == nil {
+			continue
+		}
+		end = shallow(end)
+		for _, kind := range endKinds {
+			if m := asM(end[kind]); m != nil {
+				end[kind] = ix.renderEnd(v, kind, m)
+			}
+		}
+		d[side] = end
+	}
+	return d
+}
+
+// renderEnd is the object at a relationship's end as this user may see it. Central
+// gives a person there with every attribute and every enrollment, events and data
+// values included, whatever the reader may see of them (2.42, DefaultRelationshipService
+// and RelationshipItemMapper), so what is shown is decided here, as for the same
+// objects read on their own.
+func (ix *Index) renderEnd(v *Viewer, kind string, m M) M {
+	e := ix.endObj(kind, m)
+	if !endKnown(e) {
+		return M{kind: m[kind]} // nothing says who may read the rest
+	}
+	d := shallow(m)
+	delete(d, "relationships") // central gives none here; a client's save could
+	if _, ok := d["attributes"]; ok {
+		tet := e.TET
+		if kind == store.KindEnrollment {
+			if te := ix.Get(e.TE); te != nil {
+				tet = te.TET
+			}
+		}
+		d["attributes"] = filterAttributes(v, tet, d["attributes"])
+	}
+	if _, ok := d["programOwners"]; ok {
+		d["programOwners"] = readableOwners(v, d["programOwners"], "")
+	}
+	if _, ok := d["enrollments"]; ok {
+		enrs := []any{}
+		for _, x := range ix.readableOf(v, d["enrollments"], store.KindEnrollment, ix.enrollmentsFor(v, e.UID)) {
+			enrs = append(enrs, ix.renderEnd(v, store.KindEnrollment, x))
+		}
+		d["enrollments"] = enrs
+	}
+	if _, ok := d["events"]; ok {
+		evs := []any{}
+		for _, x := range ix.readableOf(v, d["events"], store.KindEvent, ix.eventsFor(v, e.UID)) {
+			evs = append(evs, ix.renderEnd(v, store.KindEvent, x))
+		}
+		d["events"] = evs
+	}
+	return d
+}
+
+// readableOf are the objects of kind in list that are among held and that the user may
+// read. One the hub does not hold is left out: central decides who may read it (its
+// owner, the program's access level).
+func (ix *Index) readableOf(v *Viewer, list any, kind string, held []*Obj) []M {
+	may := map[string]bool{}
+	for _, o := range ix.visible(v, held) {
+		may[o.UID] = true
+	}
+	var out []M
+	for _, x := range anyList(list) {
+		if m := asM(x); may[Str(m, kind)] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
 func (ix *Index) RenderTE(v *Viewer, o *Obj, f *Fields, program string) M {
 	d := shallow(ix.fullFor(v, o))
 	if _, ok := d["attributes"]; ok {
@@ -505,14 +610,19 @@ func (ix *Index) RenderTE(v *Viewer, o *Obj, f *Fields, program string) M {
 		enrs = slices.DeleteFunc(enrs, func(e *Obj) bool { return e.Program != program })
 	}
 	sortObjs(enrs, "enrolledAt", nil)
-	if _, ok := d["programOwners"]; !ok || o.Origin == store.OriginLocal {
+	if f.Has("programOwners") {
 		owners := []any{}
+		if o.Origin != store.OriginLocal { // on a person saved here the list is the client's
+			owners = readableOwners(v, d["programOwners"], program)
+		}
+		// The hub holds an enrollment only while the facility owns it.
 		for _, e := range enrs {
-			owners = append(owners, M{"orgUnit": o.OwnerOrgUnit, "trackedEntity": o.UID, "program": e.Program})
+			if !slices.ContainsFunc(owners, func(x any) bool { return Str(asM(x), "program") == e.Program }) {
+				owners = append(owners, M{"orgUnit": e.OwnerOrgUnit, "trackedEntity": o.UID, "program": e.Program})
+			}
 		}
 		d["programOwners"] = owners
-	}
-	if !f.Has("programOwners") {
+	} else {
 		delete(d, "programOwners")
 	}
 	if f.Has("enrollments") {
@@ -587,7 +697,7 @@ func (ix *Index) renderRels(v *Viewer, uid string, _ *Fields) []any {
 	sortObjs(rels, "createdAt", nil)
 	out := []any{}
 	for _, r := range rels {
-		out = append(out, shallow(ix.fullFor(v, r)))
+		out = append(out, ix.RenderRelationship(v, r))
 	}
 	return out
 }
@@ -637,5 +747,5 @@ func (ix *Index) GetOne(v *Viewer, collection, uid string, q url.Values) (M, *AP
 	case store.KindEvent:
 		return fields.Project(ix.RenderEvent(v, o, fields)).(M), nil
 	}
-	return shallow(ix.fullFor(v, o)), nil
+	return ix.RenderRelationship(v, o), nil
 }

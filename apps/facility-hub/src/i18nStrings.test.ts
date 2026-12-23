@@ -31,4 +31,14 @@ describe('translated strings', () => {
         expect(n).toBeGreaterThan(200)
         expect(found).toEqual([])
     })
+
+    // Its steps and refusals are shown in the approval dialog.
+    it('include every text of an approval', () => {
+        const src = fs.readFileSync(
+            path.join(__dirname, 'hubaccount', 'approve.ts'),
+            'utf8'
+        )
+        const bare = /(?:new Error|await step)\(\s*(['"`][A-Z][^\n]*)/g
+        expect([...src.matchAll(bare)].map((m) => m[1])).toEqual([])
+    })
 })

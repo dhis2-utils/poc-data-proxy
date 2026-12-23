@@ -1,18 +1,24 @@
 package upgrade
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/dhis2/facility-hub/internal/config"
 	"github.com/dhis2/facility-hub/internal/core"
 	"github.com/dhis2/facility-hub/internal/store"
 )
@@ -101,5 +107,111 @@ func TestMigrationTimeoutIsTriedOnceMore(t *testing.T) {
 
 	if err := u.migrate(ctx, bad, next, "0.3.0", nil); err == nil || st.Meta("upgrade_skip") != "0.3.0" {
 		t.Fatalf("a failed migration is not skipped: %v, skip %q", err, st.Meta("upgrade_skip"))
+	}
+}
+
+// upgradeReady is an upgrader on a hub that has downloaded the release central chose:
+// its next check copies the store. The release's program runs no migrations.
+func upgradeReady(t *testing.T) *Upgrader {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	program := []byte("#!/bin/sh\nexit 1\n")
+	sum := sha256.Sum256(program)
+	plat := runtime.GOOS + "/" + runtime.GOARCH
+	manifest, _ := json.Marshal(Manifest{Version: "0.2.0", Files: map[string]string{plat: "hub"},
+		SHA256: map[string]string{plat: hex.EncodeToString(sum[:])}})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/dataStore/facility-hub-admin/release":
+			w.Write([]byte(`{"version":"0.2.0","percent":100}`))
+		case "/v0.2.0/release.json":
+			w.Write(manifest)
+		case "/v0.2.0/release.json.sig":
+			w.Write([]byte(base64.StdEncoding.EncodeToString(ed25519.Sign(priv, manifest))))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if err := st.SetDK(bytes.Repeat([]byte{7}, 32)); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.DataDir, cfg.CentralURL = dir, srv.URL
+	h := core.New(cfg, "0.1.0", st)
+	os.MkdirAll(filepath.Join(dir, "bin"), 0o755)
+	os.WriteFile(filepath.Join(dir, "bin", binaryName("0.2.0", runtime.GOOS)), program, 0o755)
+	return &Upgrader{H: h, Base: srv.URL, Key: base64.StdEncoding.EncodeToString(pub), StorePath: filepath.Join(dir, "hub.db"),
+		Drain:    func(context.Context) (int, error) { return 0, nil },
+		Shutdown: func() { t.Fatal("swapped") }}
+}
+
+// O-24: a copy of the store that does not fit is not begun. It filled the disk, stayed
+// there, and offline saves then failed, again at every cycle. The heartbeat says why,
+// once, and the release is taken when there is room.
+func TestUpgradeNeedsDiskSpace(t *testing.T) {
+	defer func(f func(string) (uint64, bool)) { diskSpace = f }(diskSpace)
+	u := upgradeReady(t)
+	next := u.StorePath + ".next"
+	diskSpace = func(string) (uint64, bool) { return 100 << 20, true }
+	for range 2 {
+		if err := u.check(context.Background()); err == nil || !strings.Contains(err.Error(), "free") {
+			t.Fatalf("with 100 MB free: %v", err)
+		}
+		if exists(next) || exists(store.DataPath(next)) {
+			t.Fatal("the store was copied")
+		}
+		if u.H.Upgrading.Load() {
+			t.Fatal("saves are refused")
+		}
+		var r Result
+		if json.Unmarshal([]byte(u.H.Store.Meta(core.MetaUpgrade)), &r); r.Result != "failed" || r.To != "0.2.0" || !strings.Contains(r.Reason, "free") {
+			t.Fatalf("recorded %+v", r)
+		}
+		u.H.Store.SetMeta(core.MetaUpgrade, strings.Replace(u.H.Store.Meta(core.MetaUpgrade), r.At, "first", 1))
+	}
+	if !strings.Contains(u.H.Store.Meta(core.MetaUpgrade), "first") {
+		t.Error("recorded again at the second cycle")
+	}
+	diskSpace = func(string) (uint64, bool) { return 1 << 40, true }
+	if err := u.check(context.Background()); err == nil || !strings.Contains(err.Error(), "migration") {
+		t.Fatalf("with room: %v, want the attempt to reach the migration", err)
+	}
+}
+
+// A store copy that fails part way (a disk that fills all the same) is removed (O-24).
+func TestFailedStoreCopyRemoved(t *testing.T) {
+	u := upgradeReady(t)
+	next := u.StorePath + ".next"
+	os.MkdirAll(filepath.Join(next, "in the way"), 0o755) // the data file is copied, then the key file fails
+	if err := u.check(context.Background()); err == nil || !strings.Contains(err.Error(), "store copy") {
+		t.Fatalf("%v, want a failed copy", err)
+	}
+	if exists(store.DataPath(next)) {
+		t.Error("the half-made copy stays")
+	}
+	if u.H.Upgrading.Load() {
+		t.Error("saves are refused after the failure")
+	}
+}
+
+// Until an upgrade is confirmed, a sync cycle that finds the next release leaves the
+// previous store alone: a rollback needs it.
+func TestCheckKeepsStoreOfUnconfirmedUpgrade(t *testing.T) {
+	u := upgradeReady(t)
+	prev := u.StorePath + ".prev"
+	writeStore(t, prev, "old")
+	u.H.FreezeLocalWrites() // as app.New does (Unconfirmed)
+	if err := u.check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	storeIs(t, prev, "old", "after a check")
+	if !u.H.Upgrading.Load() {
+		t.Error("saves are accepted before the upgrade is confirmed")
 	}
 }

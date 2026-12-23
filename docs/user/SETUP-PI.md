@@ -51,7 +51,7 @@ Nothing shows on the Pi itself: it has no screen and no keyboard.
 
 1. Take the USB stick out of the Pi, read `facility-hub/hub.txt` on the laptop or phone, and put the stick back. It holds the hub ID, the **setup code** (8 digits), and the setup Wi-Fi's name and password.
 2. On the setup page, type central's address (`https://...`, the one people use in the browser) and the setup code. **Continue.** The hub accepts only `https` with a trusted certificate.
-3. The page names the server it found. Check it is the right DHIS2, then log in with **your own** DHIS2 account (a member of the hub owners group, assigned to the facility). Do not use a superuser or an account that manages users: the hub refuses to store their passwords.
+3. The page names the server it found. Check it is the right DHIS2, then log in with **your own** DHIS2 account (a member of the hub owners group, assigned to the facility). Do not use a superuser or an account that manages users: the hub refuses the set-up, because it keeps no key for such an account.
 4. If you are assigned to more than one org unit, pick the facility. Pick the facility itself, not a district above it.
 5. If central already has a hub for that facility (the old one), the page asks to replace it: confirm.
 6. The page says "This hub now serves <facility>". The first download has started; the admin page shows its progress.

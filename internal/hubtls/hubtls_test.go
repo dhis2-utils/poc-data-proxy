@@ -425,3 +425,71 @@ func TestUnconstrainedAuthorityReplaced(t *testing.T) {
 		t.Error("the authority was not kept aside")
 	}
 }
+
+// plant puts an authority made elsewhere into dir: what the hub makes, changed by edit.
+func plant(t *testing.T, dir string, f *fakeEnv, edit func(*x509.Certificate)) {
+	t.Helper()
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "planted"},
+		NotBefore: f.now.Add(-time.Hour), NotAfter: f.now.Add(time.Hour * 24 * 365),
+		KeyUsage: x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IsCA: true, BasicConstraintsValid: true,
+		PermittedDNSDomainsCritical: true, PermittedDNSDomains: []string{"dhis2.local", "localhost"}, PermittedIPRanges: private}
+	edit(tmpl)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb, _ := x509.MarshalECPrivateKey(key)
+	os.WriteFile(filepath.Join(dir, "ca.key"), pemBlock("EC PRIVATE KEY", kb), 0o600)
+	os.WriteFile(filepath.Join(dir, "ca.crt"), pemBlock("CERTIFICATE", der), 0o644)
+}
+
+// An authority that vouches for more than the hub's names and private addresses, or for
+// more than web servers, is replaced as one without constraints is: the elevated
+// installer trusts it for the whole PC (O-38; the rest of R-27).
+func TestWideAuthorityReplaced(t *testing.T) {
+	_, public, _ := net.ParseCIDR("8.0.0.0/8")
+	_, all, _ := net.ParseCIDR("0.0.0.0/0")
+	names := func(extra ...string) func(*x509.Certificate) {
+		return func(c *x509.Certificate) { c.PermittedDNSDomains = append(c.PermittedDNSDomains, extra...) }
+	}
+	for _, tc := range []struct {
+		name           string
+		edit           func(*x509.Certificate)
+		serve, install bool // kept by the hub, and by an installer
+	}{
+		{"as the hub makes it", names(), true, true},
+		{"top-level domains", names("com", "org"), false, false},
+		{"a whole domain", names("example.org"), false, false},
+		{"every name", names(""), false, false},
+		{"another public site", names("www.bank.example.org"), true, false},
+		{"a name in hub_hosts", names("hub.clinic.example.org"), true, true},
+		{"the PC's name before it was renamed", names("clinic-1.local"), true, true},
+		{"the machine's bare name (before R-41)", names("dhis2"), true, true},
+		{"a public range", func(c *x509.Certificate) { c.PermittedIPRanges = append(slices.Clone(private), public) }, false, false},
+		{"every address", func(c *x509.Certificate) { c.PermittedIPRanges = []*net.IPNet{all} }, false, false},
+		{"addresses without limits", func(c *x509.Certificate) { c.PermittedIPRanges = nil }, false, false},
+		{"fewer ranges (before 100.64.0.0/10)", func(c *x509.Certificate) { c.PermittedIPRanges = private[:6] }, true, true},
+		{"any use", func(c *x509.Certificate) { c.ExtKeyUsage = nil }, false, false},
+		{"programs too", func(c *x509.Certificate) { c.ExtKeyUsage = append(c.ExtKeyUsage, x509.ExtKeyUsageCodeSigning) }, false, false},
+	} {
+		for _, trust := range []bool{false, true} {
+			f, dir := newFake(), t.TempDir()
+			plant(t, dir, f, tc.edit)
+			e := f.env()
+			e.extra, e.trust = []string{"hub.clinic.example.org"}, trust
+			c, err := load(dir, e)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			want := tc.serve
+			if trust {
+				want = tc.install
+			}
+			if kept := c.ca.Subject.CommonName == "planted"; kept != want {
+				t.Errorf("%s (installer %v): kept %v, want %v", tc.name, trust, kept, want)
+			}
+		}
+	}
+}

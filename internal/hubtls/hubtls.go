@@ -69,6 +69,7 @@ type env struct {
 	host  func() string
 	addrs func() []net.IP
 	extra []string // hub_hosts: further names devices use
+	trust bool     // an installer trusts the authority on the whole PC next (LoadToTrust)
 }
 
 func systemEnv() env {
@@ -105,6 +106,18 @@ func Load(dir string, extra []string) (*Certs, error) {
 	e := systemEnv()
 	e.extra = extra
 	return load(dir, e)
+}
+
+// LoadToTrust is Load for an installer, which goes on to trust the authority on the whole
+// PC: public names it permits must be the hub's own at this moment (tooWide). hub_hosts
+// is believed: this does not stop someone who can write the data folder, such as the
+// hub's own account, from naming one more specific host there. That account holds the
+// authority's key in any case, also of a new one.
+func LoadToTrust(dir string, extra []string) error {
+	e := systemEnv()
+	e.extra, e.trust = extra, true
+	_, err := load(dir, e)
+	return err
 }
 
 func load(dir string, e env) (*Certs, error) {
@@ -266,8 +279,8 @@ func ValidHostName(n string) bool {
 // (newCA writes the key first, so a ca.crt alone means the key was lost, and devices
 // install the new authority again). A key that cannot be read (permissions, I/O)
 // stops the hub rather than being replaced, since every device would have to install
-// the replacement; a corrupt one (power loss) is kept aside as ca.key.bad and
-// replaced, so the hub still starts.
+// the replacement; a corrupt one (power loss) or one the hub did not make (tooWide) is
+// kept aside as ca.key.bad and replaced, so the hub still starts.
 func (c *Certs) loadCA() error {
 	keyPEM, err := readFile(c.path("ca.key"))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -281,25 +294,59 @@ func (c *Certs) loadCA() error {
 		return fmt.Errorf("the hub's certificate authority: %w", err)
 	}
 	ca, key, err := parsePair(crtPEM, keyPEM)
-	// Every authority the hub makes has critical name constraints. One without came
-	// from elsewhere (a per-user folder the installer moves, review R-27) and would be
-	// trusted on this PC for every name: it is not used.
-	unconstrained := err == nil && (!ca.PermittedDNSDomainsCritical || len(ca.PermittedDNSDomains) == 0)
-	if err == nil && !unconstrained && c.env.now().Before(ca.NotAfter) {
+	if err == nil {
+		err = c.tooWide(ca)
+	}
+	if err == nil && !c.env.now().Before(ca.NotAfter) {
+		err = errors.New("expired")
+	}
+	if err == nil {
 		c.ca, c.caKey = ca, key
 		return nil
-	}
-	switch {
-	case unconstrained:
-		err = errors.New("without name constraints")
-	case err == nil:
-		err = errors.New("expired")
 	}
 	slog.Error("the hub's certificate authority is unusable; making a new one, which devices must install", "err", err)
 	for _, f := range []string{"ca.key", "ca.crt"} {
 		os.Rename(c.path(f), c.path(f+".bad"))
 	}
 	return c.newCA()
+}
+
+// tooWide says why ca vouches for more than an authority the hub makes. Such a one came
+// from elsewhere (a per-user folder the installer moves, review R-27) and would be
+// trusted on this PC for other sites or for programs: it is not used (O-38). Names the
+// hub may have had before stay allowed, since a new authority must be installed on every
+// device again; an installer about to trust it accepts public names only if they are the
+// hub's now (LoadToTrust).
+func (c *Certs) tooWide(ca *x509.Certificate) error {
+	if !ca.PermittedDNSDomainsCritical || len(ca.PermittedDNSDomains) == 0 || len(ca.PermittedIPRanges) == 0 {
+		return errors.New("without name constraints")
+	}
+	if !slices.Equal(ca.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}) || len(ca.UnknownExtKeyUsage) > 0 {
+		return errors.New("not for web servers only")
+	}
+	host := strings.ToLower(strings.TrimSuffix(c.env.host(), "."))
+	own := append(ownNames(host, c.env.extra), host) // host: bare in authorities from before R-41
+	for _, n := range ca.PermittedDNSDomains {
+		if n == "" || !slices.Contains(own, n) && !localName(n) && (c.env.trust || !ValidHostName(n)) {
+			return fmt.Errorf("permits %q, not a name of this hub", n)
+		}
+	}
+	for _, r := range ca.PermittedIPRanges {
+		ones, _ := r.Mask.Size()
+		if !slices.ContainsFunc(private, func(p *net.IPNet) bool {
+			most, _ := p.Mask.Size()
+			return len(p.IP) == len(r.IP) && ones >= most && p.Contains(r.IP)
+		}) {
+			return fmt.Errorf("permits %v, not a private range", r)
+		}
+	}
+	return nil
+}
+
+// localName: a host under a suffix no public site can have.
+func localName(n string) bool {
+	return ValidHostName(n) && slices.ContainsFunc([]string{".local", ".lan", ".internal", ".home.arpa"},
+		func(s string) bool { return strings.HasSuffix(strings.ToLower(n), s) })
 }
 
 func parsePair(crtPEM, keyPEM []byte) (*x509.Certificate, *ecdsa.PrivateKey, error) {

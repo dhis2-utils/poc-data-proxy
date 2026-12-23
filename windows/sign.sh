@@ -4,13 +4,17 @@
 # ~/.cache/hub-signing, which Windows does not trust: no supplier certificate exists
 # yet (docs/OPERATIONS.md, "Signing releases").
 #
+# With a supplier's certificate it adds a timestamp (SIGN_TIMESTAMP, by default
+# DigiCert's), so the signature stays valid after the certificate ends (review R-49).
+#
 #   windows/sign.sh file.exe
 set -euo pipefail
 FILE=$1
 CERT=${SIGN_CERT:-} KEY=${SIGN_KEY:-}
+TS=(-ts "${SIGN_TIMESTAMP:-http://timestamp.digicert.com}")
 if [ -z "$CERT" ] || [ -z "$KEY" ]; then
   D=$HOME/.cache/hub-signing
-  CERT=$D/test-ca.crt KEY=$D/test-ca.key
+  CERT=$D/test-ca.crt KEY=$D/test-ca.key TS=()
   if [ ! -s "$CERT" ]; then
     mkdir -p "$D" && chmod 700 "$D"
     # A config file rather than -addext: macOS's LibreSSL may lack it.
@@ -19,5 +23,5 @@ if [ -z "$CERT" ] || [ -z "$KEY" ]; then
   fi
 fi
 osslsigncode sign -certs "$CERT" -key "$KEY" -h sha256 -n "DHIS2 Facility Hub" \
-  -i https://github.com/dhis2-utils/poc-data-proxy -in "$FILE" -out "$FILE.signed" >/dev/null
+  -i https://github.com/dhis2-utils/poc-data-proxy ${TS[@]+"${TS[@]}"} -in "$FILE" -out "$FILE.signed" >/dev/null
 mv "$FILE.signed" "$FILE"

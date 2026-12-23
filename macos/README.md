@@ -3,7 +3,7 @@
 For the DHIS2 team to try the hub on their own Macs, against a test DHIS2: the same hub, app, staging and upgrades as in the field. It isn't meant for facilities, which run a Pi kit or a Windows PC (docs/DEPLOYMENT.md).
 
 ```bash
-macos/install.sh                    # the latest release from GitHub (checked against its checksums)
+macos/install.sh                    # the latest release from GitHub (checked against its signed checksums)
 macos/install.sh --hub ./hub        # a hub you built: CGO_ENABLED=0 GOOS=darwin go build -o hub ./cmd/hub
 macos/install.sh --uninstall [--remove-data]
 ```
@@ -27,7 +27,7 @@ Open the address the script prints (`https://dhis2.local`, with a port if 443 wa
 - A binary you download in a browser is quarantined: the script clears that flag on its copy.
 - Nothing is signed with an Apple Developer ID; it would only matter for a `.pkg` installer, which there isn't one of.
 
-**Tested by** `.github/workflows/macos.yml` on every push:
+**Tested by** `.github/workflows/macos.yml`, which is run by hand:
 - the Go tests on macOS;
 - the install, checked: the agent runs and answers over HTTPS at `localhost` and `dhis2.local`, and the authority is trusted;
 - the uninstall.

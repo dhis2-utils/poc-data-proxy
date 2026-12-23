@@ -49,8 +49,6 @@ type ImportOutcome struct {
 	Accepted []*Obj
 	Flat     M // accepted objects as a flat payload, for the outbox
 	Refs     []store.OutboxRef
-	// Parents are UIDs the accepted objects reference (used for depends_on_seq).
-	Parents []string
 	// Atomic is set when atomicMode=ALL rejected everything because of an error.
 	Atomic bool
 	// Bases are central's updatedAt of the copies these saves edit, by UID, for objects
@@ -104,13 +102,12 @@ type Importer struct {
 	pending     map[string]*Obj // accepted in this payload
 	rejected    map[string]bool
 	outcome     *ImportOutcome
-	parentsSeen map[string]bool
 }
 
 // Import validates every object, accepting what passes (atomicMode=OBJECT behaviour).
 // Nothing is written; the caller persists Accepted.
 func (im *Importer) Import(payload M) *ImportOutcome {
-	im.pending, im.rejected, im.parentsSeen = map[string]*Obj{}, map[string]bool{}, map[string]bool{}
+	im.pending, im.rejected = map[string]*Obj{}, map[string]bool{}
 	im.outcome = &ImportOutcome{Flat: M{"trackedEntities": []any{}, "enrollments": []any{}, "events": []any{}, "relationships": []any{}}}
 	if im.Strategy == "" {
 		im.Strategy = "CREATE_AND_UPDATE"
@@ -143,11 +140,8 @@ func (im *Importer) Import(payload M) *ImportOutcome {
 			store.KindEvent: "events", store.KindRelationship: "relationships"}[it.Kind]
 		im.outcome.Flat[key] = append(im.outcome.Flat[key].([]any), it.Data)
 	}
-	for p := range im.parentsSeen {
-		im.outcome.Parents = append(im.outcome.Parents, p)
-	}
 	if im.AtomicAll && len(im.outcome.Errors) > 0 && len(im.outcome.Accepted) > 0 {
-		im.outcome.Accepted, im.outcome.Refs, im.outcome.Parents = nil, nil, nil
+		im.outcome.Accepted, im.outcome.Refs = nil, nil
 		im.outcome.Flat = M{"trackedEntities": []any{}, "enrollments": []any{}, "events": []any{}, "relationships": []any{}}
 		im.outcome.Atomic = true
 	}
@@ -168,10 +162,17 @@ func (im *Importer) resolve(uid string) (o *Obj, parentRejected bool) {
 		return p, false
 	}
 	if o := im.Ix.Get(uid); im.Ix.CanRead(im.V, o) {
-		im.parentsSeen[uid] = true
 		return o, false
 	}
 	return nil, false
+}
+
+// readable reports whether the user may see a stored object, or could until central
+// deleted it.
+func (im *Importer) readable(o *Obj) bool {
+	v := *im.V
+	v.IncludeDeleted = true
+	return im.Ix.CanRead(&v, o)
 }
 
 func (im *Importer) existing(it *Item) (*Obj, []ErrorReport) {
@@ -179,24 +180,22 @@ func (im *Importer) existing(it *Item) (*Obj, []ErrorReport) {
 	if old == nil {
 		old = im.Ix.Get(it.UID)
 	}
+	if im.pending[it.UID] == nil && ((old == nil && im.Strategy == "UPDATE") || (old != nil && !im.readable(old))) {
+		// The same answer for a record the hub lacks and one this user may not see, of
+		// any kind or deleted: central decides on both, and nothing tells which it is.
+		return nil, im.errf(it, "E1000", "needs connection: %s `%s` is not available offline", it.Kind, it.UID)
+	}
 	if old != nil && old.Kind != it.Kind {
 		return nil, im.errf(it, "E1048", "Object: `%s`, uid: `%s`, is already used by another object", TrackerType(it.Kind), it.UID)
 	}
 	switch {
-	case old != nil && old.Deleted && im.pending[it.UID] == nil:
+	case old != nil && old.Deleted:
 		// A tombstone: central refuses to change what it deleted, with these codes.
 		code := map[string]string{store.KindTrackedEntity: "E1114", store.KindEnrollment: "E1113",
 			store.KindEvent: "E1082", store.KindRelationship: "E4017"}[it.Kind]
 		return nil, im.errf(it, code, "%s: `%s`, is already deleted and can't be modified.", TrackerType(it.Kind), it.UID)
-	case old != nil && !im.Ix.CanRead(im.V, old) && im.pending[it.UID] == nil:
-		return nil, im.errf(it, "E1000", "needs connection: %s `%s` is not available offline", it.Kind, it.UID)
 	case old != nil && im.Strategy == "CREATE":
 		return nil, im.errf(it, "E1030", "%s `%s` already exists", it.Kind, it.UID)
-	case old == nil && im.Strategy == "UPDATE":
-		return nil, im.errf(it, "E1063", "%s `%s` does not exist", it.Kind, it.UID)
-	}
-	if old != nil {
-		im.parentsSeen[it.UID] = true
 	}
 	return old, nil
 }
@@ -291,7 +290,7 @@ func (im *Importer) validateTE(it *Item, old *Obj) (*Obj, bool, []ErrorReport) {
 	if !im.V.Access.TET(tet).Write {
 		return nil, false, im.errf(it, "E1001", "User: `%s`, has no data write access to tracked entity type: `%s`.", im.UserUID, tet)
 	}
-	if errs := im.checkUnique(it); errs != nil {
+	if errs := im.checkUnique(it, it.UID); errs != nil {
 		return nil, false, errs
 	}
 	if errs := im.checkValueTypes(it); errs != nil {
@@ -303,8 +302,9 @@ func (im *Importer) validateTE(it *Item, old *Obj) (*Obj, bool, []ErrorReport) {
 }
 
 // checkUnique rejects values of unique attributes that already exist in the store.
-// Central does the authoritative check on push (spec 13.3 scenario 7).
-func (im *Importer) checkUnique(it *Item) []ErrorReport {
+// Central does the authoritative check on push (spec 13.3 scenario 7). te is the person
+// the values are of, whether sent under them or under an enrollment.
+func (im *Importer) checkUnique(it *Item, te string) []ErrorReport {
 	if im.V.Catalog == nil {
 		return nil
 	}
@@ -324,10 +324,10 @@ func (im *Importer) checkUnique(it *Item) []ErrorReport {
 		}
 	}
 	for attr, val := range attrValues(it.Data, "attributes", "attribute") {
-		if !unique[attr] || val == "" || val == "<nil>" {
+		if !unique[attr] || val == "" {
 			continue
 		}
-		if im.Ix.AttributeValueTaken(attr, val, it.UID) {
+		if im.Ix.AttributeValueTaken(attr, val, te) {
 			return im.errf(it, "E1064", "Non-unique attribute value `%s` for attribute `%s`", val, attr)
 		}
 	}
@@ -388,13 +388,52 @@ func (im *Importer) validateEnrollment(it *Item, old *Obj) (*Obj, bool, []ErrorR
 	if errs = append(errs, im.checkEnrollmentDates(it, old, pm)...); len(errs) > 0 {
 		return nil, false, errs
 	}
+	// Attributes sent under the enrollment are the person's, as on central.
+	if errs := im.checkUnique(it, te); errs != nil {
+		return nil, false, errs
+	}
+	if errs := im.checkValueTypes(it); errs != nil {
+		return nil, false, errs
+	}
 	o := im.newObj(it, old)
 	o.TE, o.Program = te, program
+	im.attributesToPerson(parent, it, pm)
 	if Str(o.Data, "status") == "" {
 		o.Data["status"] = "ACTIVE"
 	}
 	o.Data["trackedEntity"], o.Data["program"] = te, program
 	return o, old == nil, nil
+}
+
+// attributesToPerson gives the hub's copy of the person the values of the program's
+// attributes sent under their enrollment. Central stores them as the person's, and
+// searches and the unique check read the person's (review O-18). An attribute outside
+// the program is left out: central refuses it (E1019). Capture sends them in both
+// places, and then nothing changes here. The save stays the enrollment's: a person not
+// in this payload keeps their sync state and is not pushed, and a discard of the
+// refused enrollment gives them central's values again (sync/discard.go).
+func (im *Importer) attributesToPerson(te *Obj, it *Item, pm *access.ProgramMeta) {
+	has := attrValues(te.Data, "attributes", "attribute")
+	var attrs []any
+	changed := false
+	for _, a := range list(it.Data, "attributes") {
+		id := Str(a, "attribute")
+		if slices.ContainsFunc(pm.Attributes, func(p access.AttrMeta) bool { return p.ID == id }) {
+			attrs = append(attrs, a)
+			changed = changed || has[id] != valueText(a["value"])
+		}
+	}
+	if !changed {
+		return
+	}
+	d := Merge(im.Ix.Full(te), clone(M{"attributes": attrs}))
+	if im.pending[te.UID] != nil {
+		te.Data = d // accepted in this payload: im.pending and the outcome hold this copy
+		return
+	}
+	upd := te.WithData(d)
+	im.pending[te.UID] = upd
+	im.outcome.Accepted = append(im.outcome.Accepted, upd)
 }
 
 // tetReadable refuses an enrollment or event in a tracker program whose tracked entity
@@ -471,14 +510,18 @@ func (im *Importer) validateEvent(it *Item, old *Obj) (*Obj, bool, []ErrorReport
 		return nil, false, im.errf(it, "E1079", "Event: `%s`, program: `%s` is different from program defined in program stage: `%s`.", it.UID, p, stage)
 	}
 	pm := im.V.Catalog.Programs[program]
-	if errs := im.checkAOC(it, Str(it.Data, "attributeOptionCombo"), pm.CategoryCombo); errs != nil {
+	aoc, errs := im.eventAOC(it, pm.CategoryCombo)
+	if errs == nil {
+		errs = im.checkAOC(it, aoc, pm.CategoryCombo)
+	}
+	if errs != nil {
 		return nil, false, errs
 	}
 	if errs := im.checkEventProgramRules(it, old, program, pm); errs != nil {
 		return nil, false, errs
 	}
 	if pm.Event {
-		return im.eventProgramEvent(it, old, program, stage)
+		return im.eventProgramEvent(it, old, program, stage, aoc)
 	}
 	if errs := im.tetReadable(it, program, pm); errs != nil {
 		return nil, false, errs
@@ -515,6 +558,7 @@ func (im *Importer) validateEvent(it *Item, old *Obj) (*Obj, bool, []ErrorReport
 		return nil, false, errs
 	}
 	o := im.newObj(it, old)
+	im.setAOC(o, aoc)
 	o.TE, o.Enrollment, o.Program, o.Stage = parent.TE, enr, program, stage
 	o.Data["program"], o.Data["programStage"], o.Data["enrollment"], o.Data["trackedEntity"] = program, stage, enr, parent.TE
 	if Str(o.Data, "status") == "" {
@@ -588,6 +632,49 @@ func (im *Importer) checkEnrollmentDates(it *Item, old *Obj, pm *access.ProgramM
 	return errs
 }
 
+// eventAOC is the attribute option combination an event names, itself or by its
+// category options (attributeCategoryOptions, separated by commas), as Capture web
+// does: the one of combo with exactly these options, as central finds it. Options that
+// make none, or not the combination also given, are refused (E1117; CategoryOption-
+// ComboValidator, 2.42.7.1 and 2.43.3). An event of a program with the default
+// combination takes the default, whatever options it names; central checks those.
+func (im *Importer) eventAOC(it *Item, combo string) (string, []ErrorReport) {
+	aoc := Str(it.Data, "attributeOptionCombo")
+	var opts []string
+	for _, o := range strings.Split(Str(it.Data, "attributeCategoryOptions"), ",") {
+		if o = strings.TrimSpace(o); o != "" && !slices.Contains(opts, o) {
+			opts = append(opts, o)
+		}
+	}
+	if combo == "" || len(opts) == 0 || (aoc != "" && !slices.Contains(im.V.Catalog.ComboAOCs[combo], aoc)) {
+		return aoc, nil // nothing to work out, or checkAOC refuses the combination
+	}
+	slices.Sort(opts)
+	of := func(id string) bool {
+		return slices.Equal(slices.Compact(slices.Sorted(slices.Values(im.V.Catalog.AOCs[id]))), opts)
+	}
+	if aoc != "" && of(aoc) {
+		return aoc, nil
+	}
+	if aoc == "" {
+		if i := slices.IndexFunc(im.V.Catalog.ComboAOCs[combo], of); i >= 0 {
+			return im.V.Catalog.ComboAOCs[combo][i], nil
+		}
+	}
+	return "", im.errf(it, "E1117", "CategoryOptionCombo not found for CategoryCombo `%s` and CategoryOptions `%s`.",
+		cmp.Or(aoc, combo), strings.Join(opts, ", "))
+}
+
+// setAOC gives the hub's copy the combination and its options, as central lists both:
+// who may read the event is decided on the combination (optionsReadable). The default
+// is normalise's.
+func (im *Importer) setAOC(o *Obj, aoc string) {
+	if aoc != "" && aoc != im.DefaultAOC {
+		o.Data["attributeOptionCombo"] = aoc
+		o.Data["attributeCategoryOptions"] = strings.Join(im.V.Catalog.AOCs[aoc], ",")
+	}
+}
+
 // checkAOC applies central's rule for a non-default attribute option combination
 // offline: it must be one of combo's (E1055), and the user must be allowed to write
 // each of its category options (E1099). combo is "" for a default combination, which
@@ -610,7 +697,7 @@ func (im *Importer) checkAOC(it *Item, aoc, combo string) []ErrorReport {
 
 // eventProgramEvent validates an event of an event program: no person or enrollment;
 // the facility as org unit; data write access to the program and its stage.
-func (im *Importer) eventProgramEvent(it *Item, old *Obj, program, stage string) (*Obj, bool, []ErrorReport) {
+func (im *Importer) eventProgramEvent(it *Item, old *Obj, program, stage, aoc string) (*Obj, bool, []ErrorReport) {
 	if errs := im.orgUnitOK(it, old); errs != nil {
 		return nil, false, errs
 	}
@@ -624,6 +711,7 @@ func (im *Importer) eventProgramEvent(it *Item, old *Obj, program, stage string)
 		return nil, false, errs
 	}
 	o := im.newObj(it, old)
+	im.setAOC(o, aoc)
 	o.TE, o.Enrollment, o.Program, o.Stage = "", "", program, stage
 	o.Data["program"], o.Data["programStage"] = program, stage
 	delete(o.Data, "enrollment")

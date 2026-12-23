@@ -4,7 +4,7 @@
 //	hub [serve] -config hub.yaml      run the hub
 //	hub migrate -db path              run store migrations on a copy (used by upgrades; data key on HUB_DK_FD)
 //	hub keygen -out prefix            create a release signing key pair
-//	hub release -key k -dir d -version v linux/arm64=path ...   publish a signed release
+//	hub release -key k -trusted pubs -dir d -version v linux/arm64=path ...   publish a signed release
 package main
 
 import (
@@ -111,17 +111,18 @@ func serve(args []string) error {
 
 // serveCtx runs the hub until ctx ends (a signal, or the Windows service manager).
 func serveCtx(ctx context.Context, cfgPath string) error {
-	cfg, err := config.Load(cfgPath)
-	if err != nil {
-		return err
-	}
+	cfg, cfgErr := config.Load(cfgPath)
 	logToFile(cfg.DataDir)
 	for _, k := range cfg.Unknown {
 		slog.Warn("hub.yaml: unknown key, ignored (a typo?)", "at", k)
 	}
-	// A swapped-in release that keeps exiting before its health check is rolled back.
+	// A swapped-in release that keeps exiting before its health check is rolled back: also
+	// one that refuses a value in hub.yaml which the old release took (review O-25).
 	if err := upgrade.CountStart(cfg.DataDir, filepath.Join(cfg.DataDir, "hub.db"), version); err != nil {
 		return err
+	}
+	if cfgErr != nil {
+		return cfgErr
 	}
 	if startFail == "true" {
 		return errors.New("this release cannot start (test build)")
@@ -143,10 +144,8 @@ func serveCtx(ctx context.Context, cfgPath string) error {
 	}
 	a.SetRestart(restartFunc(shutdown, a.Close, os.Executable, upgrade.Reexec, os.Exit))
 	defer a.Close()
-	if dk := upgrade.HandedOverDK(); dk != nil {
-		if err := a.Hub.Unlock(dk); err != nil {
-			slog.Error("unlock with handed-over key", "err", err)
-		}
+	if err := a.Resume(upgrade.HandedOverDK()); err != nil {
+		return err
 	}
 	// No WriteTimeout: app downloads over weak facility Wi-Fi can take minutes.
 	// MaxHeaderBytes: Go's default of 1 MB per request lets anyone hold a lot of
@@ -205,11 +204,16 @@ func serveCtx(ctx context.Context, cfgPath string) error {
 		}
 	}
 	a.Start(ctx)
+	stopped, checked := make(chan struct{}), make(chan struct{})
 	go func() {
 		<-ctx.Done()
 		shutdown()
+		close(stopped)
 	}()
-	go a.Upgrader.AfterBoot(ctx, fmt.Sprintf("%s://127.0.0.1:%s/hub/status", scheme, port))
+	go func() {
+		a.Upgrader.AfterBoot(ctx, selfURL(scheme, ln.Addr())+"/hub/status")
+		close(checked)
+	}()
 	// The Windows installer reads the running version from here rather than run the
 	// installed hub.exe elevated: the service's account can change that file (review R-27).
 	os.WriteFile(filepath.Join(cfg.DataDir, "version"), []byte(version+"\n"), 0o644)
@@ -221,8 +225,25 @@ func serveCtx(ctx context.Context, cfgPath string) error {
 		err = srv.Serve(ln)
 	}
 	if errors.Is(err, http.ErrServerClosed) {
-		<-ctx.Done()
+		// Serve returns when the stop begins: the store stays open until the requests in
+		// progress are answered (shutdown's 10 seconds at most), and a release being
+		// checked has noted the stop (Upgrader.confirm).
+		<-stopped
+		select {
+		case <-checked:
+		case <-time.After(2 * time.Second):
+		}
 		return nil
 	}
 	return err
+}
+
+// selfURL is where the hub reaches itself: the one address it listens on (listen in
+// hub.yaml), or loopback when it listens on all of them.
+func selfURL(scheme string, addr net.Addr) string {
+	host, port, _ := net.SplitHostPort(addr.String())
+	if ip := net.ParseIP(host); ip == nil || ip.IsUnspecified() {
+		host = "127.0.0.1"
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
 }

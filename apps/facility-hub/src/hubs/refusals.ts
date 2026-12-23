@@ -1,3 +1,4 @@
+import i18n from '@dhis2/d2-i18n'
 import { writeAdminEntry } from './adminEntry'
 import { Heartbeat } from './flags'
 import { HubRow, Issue } from './useHubs'
@@ -189,9 +190,40 @@ export const withRetry = (list: Retry[], r: Retry): Retry[] =>
 const retriesPath = '/dataStore/facility-hub-admin/retries'
 
 /** The retries asked for so far (facility-hub-admin/retries), oldest first. */
-export const readRetries = async (api: Api): Promise<Retry[]> => {
-    const v = await getOrNull<{ retries?: Retry[] }>(api, retriesPath)
-    return Array.isArray(v?.retries) ? v.retries : []
+export const readRetries = async (api: Api): Promise<Retry[]> =>
+    retriesOf(await getOrNull<Retries>(api, retriesPath))
+
+type Retries = { retries?: Retry[] }
+
+const retriesOf = (v: Retries | null) =>
+    Array.isArray(v?.retries) ? v.retries : []
+
+/**
+ * Adds r to the list as central has it now, then reads the list again: central has no
+ * conditional write, so another manager's request saved at the same moment may have
+ * replaced this one, which is then added again (review O-32). The list as read last.
+ */
+const addRetry = async (
+    api: Api,
+    r: Retry,
+    managers?: string
+): Promise<Retry[]> => {
+    for (let i = 0; i < 3; i++) {
+        await writeAdminEntry<Retries>(api, {
+            key: 'retries',
+            value: (latest) => ({ retries: withRetry(retriesOf(latest), r) }),
+            managers,
+        })
+        const list = await readRetries(api)
+        if (list.some((x) => x.id === r.id)) {
+            return list
+        }
+    }
+    throw new Error(
+        i18n.t(
+            'Other requests were saved at the same time and replaced this one. Try again.'
+        )
+    )
 }
 
 /**
@@ -218,7 +250,7 @@ export const resend = async (
     }
 ): Promise<Retry[]> => {
     const as = user?.trim()
-    const retries = withRetry(await readRetries(api), {
+    const request: Retry = {
         id,
         kind: group.kind,
         program: group.program,
@@ -227,13 +259,8 @@ export const resend = async (
         by,
         ...(as ? { user: as } : {}),
         orgUnits,
-    })
-    await writeAdminEntry(api, {
-        key: 'retries',
-        value: { retries },
-        managers,
-    })
-    return retries
+    }
+    return addRetry(api, request, managers)
 }
 
 /** A random identifier for a retry (hubs remember the ones they applied). */
@@ -264,7 +291,7 @@ export const discardGroup = async (
         orgUnits: string[]
     }
 ): Promise<Retry[]> => {
-    const retries = withRetry(await readRetries(api), {
+    const request: Retry = {
         id,
         action: 'discard',
         kind: group.kind,
@@ -273,9 +300,8 @@ export const discardGroup = async (
         at,
         by,
         orgUnits,
-    })
-    await writeAdminEntry(api, { key: 'retries', value: { retries }, managers })
-    return retries
+    }
+    return addRetry(api, request, managers)
 }
 
 /** One refused change, as a hub page lists it (facility-hub-issues/<hub ID>-<n>). */
@@ -298,7 +324,7 @@ export const discardChange = async (
         managers,
     }: { by: string; at: string; id: string; managers?: string }
 ): Promise<Retry[]> => {
-    const retries = withRetry(await readRetries(api), {
+    const request: Retry = {
         id,
         action: 'discard',
         issue: issue.key,
@@ -309,9 +335,8 @@ export const discardChange = async (
         code: issue.codes.join(', '),
         at,
         by,
-    })
-    await writeAdminEntry(api, { key: 'retries', value: { retries }, managers })
-    return retries
+    }
+    return addRetry(api, request, managers)
 }
 
 /** The discard asked for this refused change, if any. */

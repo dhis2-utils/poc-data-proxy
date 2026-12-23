@@ -74,15 +74,24 @@ func (h *Hub) TokenUIDs() []string {
 // Revoked reports whether the Facility Hub app revoked this hub's tokens.
 func (h *Hub) Revoked() bool { return h.Store.Meta(MetaRetired) == retiredRevoked }
 
-// DropTokens deletes on central every token the hub still holds, each as its owner,
-// and forgets them: when its tokens were revoked (a revoked hub makes no new ones),
-// and at a reset.
 // DropUserToken deletes the user's token on central, with their own credential, and
-// forgets it and any kept password, and keeps them from logging in offline: for a
-// registered user who may now manage users on central (Me.ManagesUsers).
+// forgets it, any kept password and their key slot, and keeps them from logging in
+// offline: for a registered user who may now manage users on central (Me.ManagesUsers).
+// The slot stays while it is the last that opens the hub: without it, nobody could
+// unlock the hub after a restart. It then goes at a later login of theirs.
 func (h *Hub) DropUserToken(ctx context.Context, u *store.User, with central.Auth) {
 	h.Store.SetNeedsLogin(u.ID, true)
-	if !h.Unlocked() || !(u.HasPAT || u.HasPassword) {
+	if !h.Unlocked() {
+		return
+	}
+	if len(u.WrappedDK) > 0 {
+		if gone, err := h.Store.DropKeySlot(u.ID); err != nil {
+			slog.Error("removing the key slot of a user who can manage users on central", "user", u.Username, "err", err)
+		} else if !gone {
+			slog.Warn("a user who can manage users on central keeps their key slot: no one else's opens the hub yet", "user", u.Username)
+		}
+	}
+	if !u.HasPAT && !u.HasPassword {
 		return
 	}
 	if u.PATUID != "" {
@@ -93,6 +102,28 @@ func (h *Hub) DropUserToken(ctx context.Context, u *store.User, with central.Aut
 	slog.Info("deleted the token of a user who can manage users on central", "user", u.Username)
 }
 
+// ForgetAccount ends what the hub held for the account that had this username on
+// central before another account got it (review R-40): sessions, token (deleted on
+// central with itself, if central still takes it), access lists and cached answers.
+func (h *Hub) ForgetAccount(ctx context.Context, u *store.User) error {
+	h.Sessions.DropUser(u.Username)
+	if key, err := h.Store.PAT(u); err == nil && key != "" && u.PATUID != "" {
+		h.Central.JSON(ctx, "DELETE", "/api/apiToken/"+url.PathEscape(u.PATUID), nil, central.Auth{PAT: key}, nil)
+	}
+	if err := h.Store.ForgetAccount(u.ID, aggAccessKey(u.ID), aggStampKey(u.ID)); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	delete(h.access, u.ID)
+	delete(h.aggAccess, u.ID)
+	h.mu.Unlock()
+	slog.Warn("the username belongs to another account on central now: what the hub held for the old one is dropped", "user", u.Username)
+	return nil
+}
+
+// DropTokens deletes on central every token the hub still holds, each as its owner,
+// and forgets them: when its tokens were revoked (a revoked hub makes no new ones),
+// and at a reset.
 func (h *Hub) DropTokens(ctx context.Context) {
 	users, _ := h.Store.Users()
 	for _, u := range users {

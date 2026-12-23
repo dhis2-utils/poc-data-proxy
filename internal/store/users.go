@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -144,7 +145,8 @@ func (s *Store) TouchLogin(id int64) error {
 // PruneKeySlots removes the key slots of users who have not logged in within maxAge,
 // except the keep most recently used ones, so a reboot can always be unlocked. Every
 // slot lets someone holding the disk test password guesses offline; a slot nobody
-// uses is only risk. The user gets a new slot at their next online login.
+// uses is only risk. The user gets a new slot at their next online login. The slot's copy
+// for the stick goes first: after a stop in between, the next prune takes the slot too.
 func (s *Store) PruneKeySlots(maxAge time.Duration, keep int) ([]string, error) {
 	users, err := s.Users()
 	if err != nil {
@@ -163,6 +165,9 @@ func (s *Store) PruneKeySlots(maxAge time.Duration, keep int) ([]string, error) 
 		if i < keep || ParseTime(u.LastLoginAt).After(cutoff) {
 			continue
 		}
+		if err := s.SetStickSlot(u.ID, nil); err != nil {
+			return pruned, err
+		}
 		if _, err := s.Keys.Exec(`UPDATE key_slots SET wrapped_dk=NULL, kek_salt=x'' WHERE id=?`, u.ID); err != nil {
 			return pruned, err
 		}
@@ -172,6 +177,43 @@ func (s *Store) PruneKeySlots(maxAge time.Duration, keep int) ([]string, error) 
 		return pruned, s.checkpointKeys()
 	}
 	return pruned, nil
+}
+
+// DropKeySlot removes a user's key slot, here and from the stick's next copy, unless no
+// other user who may log in has one: the last key that opens the hub stays. It reports
+// whether the user has no slot now.
+func (s *Store) DropKeySlot(id int64) (bool, error) {
+	res, err := s.Keys.Exec(`UPDATE key_slots SET wrapped_dk=NULL, kek_salt=x'' WHERE id=?1 AND EXISTS
+ (SELECT 1 FROM key_slots o WHERE o.id<>?1 AND length(o.wrapped_dk)>0 AND o.needs_login=0)`, id)
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	if err := s.SetStickSlot(id, nil); err != nil {
+		return false, err
+	}
+	return true, s.checkpointKeys()
+}
+
+// ForgetAccount drops what the store holds of the central account a user row stood for,
+// when central gave its username to another account: token, password, access list,
+// cached answers, and the state kept for it under stateKeys.
+func (s *Store) ForgetAccount(id int64, stateKeys ...string) error {
+	return s.Tx(context.Background(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`UPDATE users SET pat_enc=NULL, pat_uid='', pat_expires='', pw_enc=NULL, access_json_enc=NULL,
+ access_refreshed_at='' WHERE id=?`, id); err != nil {
+			return err
+		}
+		for _, key := range stateKeys {
+			if _, err := tx.Exec(`DELETE FROM state WHERE key=?`, key); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(`DELETE FROM http_cache WHERE user_id=?`, id)
+		return err
+	})
 }
 
 // SetNeedsLogin is in the key file, so an offline login can refuse before unlock. The

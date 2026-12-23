@@ -21,8 +21,9 @@ type Save struct {
 	UID    string
 	Parent string // the event's enrollment
 	Stage  string // the event's program stage
-	// Program a tracked entity was saved enrolled in: central lists the program's
-	// attributes only when read with it.
+	// Program a tracked entity was saved enrolled in, or an event belongs to: central
+	// lists the program's attributes only when read with it, and 2.43 lists an
+	// enrollment's events only with it.
 	Program string
 	Status  string            // the event's or enrollment's status
 	Values  map[string]string // attributes (tracked entities) or data values (events)
@@ -105,6 +106,7 @@ func (l *Ledger) Confirmed(user string, payload map[string]any) {
 				s.UID, _ = o["event"].(string)
 				s.Parent, _ = o["enrollment"].(string)
 				s.Stage, _ = o["programStage"].(string)
+				s.Program, _ = o["program"].(string)
 				s.Status, _ = o["status"].(string)
 				for _, d := range asAnyList(o["dataValues"]) {
 					dm := d.(map[string]any)
@@ -308,23 +310,33 @@ func (l *Ledger) ownAttrs(tet string) map[string]bool {
 }
 
 // duplicates finds another event on central in the same enrollment and stage with
-// the same values, not in the ledger. Live only: the fake does not list by enrollment.
+// the same values, not in the ledger. An event program's events share no enrollment, and
+// other scenarios leave some there: a copy also has the date and the author of the event
+// saved. Live only: the fake does not list by enrollment.
 func (l *Ledger) duplicates(s Save) string {
 	if s.Kind != "events" || !l.e.Live() || len(s.Values) == 0 {
 		return ""
 	}
-	var res struct {
-		Events []struct {
-			Event      string
-			DataValues []struct{ DataElement, Value string }
-		} `json:"events"`
+	type event struct {
+		Event, OccurredAt string
+		CreatedBy         struct{ Username string }
+		DataValues        []struct{ DataElement, Value string }
 	}
-	q := url.Values{"enrollments": {s.Parent}, "programStage": {s.Stage}, "fields": {"event,dataValues"}, "paging": {"false"}}
+	var res struct{ Events []event }
+	q := url.Values{"enrollments": {s.Parent}, "programStage": {s.Stage}, "fields": {"event,occurredAt,createdBy[username],dataValues"}, "paging": {"false"}}
+	if s.Program != "" {
+		q.Set("program", s.Program)
+	}
 	if err := l.e.Central.JSON("GET", "/api/tracker/events?"+q.Encode(), nil, &res); err != nil {
+		l.e.T.Errorf("looking for duplicates of event %s: %v", s.UID, err)
 		return ""
 	}
 	var dups []string
+	own := slices.IndexFunc(res.Events, func(ev event) bool { return ev.Event == s.UID })
 	for _, ev := range res.Events {
+		if own >= 0 && (ev.OccurredAt != res.Events[own].OccurredAt || ev.CreatedBy != res.Events[own].CreatedBy) {
+			continue
+		}
 		if ev.Event == s.UID || slices.ContainsFunc(l.Saves, func(x Save) bool { return x.UID == ev.Event }) {
 			continue
 		}

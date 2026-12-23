@@ -13,6 +13,9 @@ import {
     poolValue,
     tokensValue,
     wholeNumber,
+    mergeEdits,
+    overwritesValue,
+    Retention,
 } from './settings'
 
 describe('wholeNumber', () => {
@@ -203,5 +206,48 @@ describe('metadataReloadValue', () => {
                 note: 'x',
             })
         ).toEqual({ at: '2026-11-06T13:00:00.000Z', note: 'x' })
+    })
+})
+
+// A save changes what the user changed, not what another manager did (review O-32).
+describe('mergeEdits', () => {
+    const base: Retention = {
+        defaultMonths: 0,
+        programs: { P1: 6, P2: 6 },
+        x: 1,
+    }
+    const latest: Retention = {
+        defaultMonths: 24,
+        programs: { P1: 6, P2: 3, P3: 12 },
+    }
+
+    it('writes nothing new when nothing was changed', () => {
+        expect(mergeEdits(base, { ...base }, latest)).toEqual(latest)
+    })
+
+    it('adds, changes and removes single rows', () => {
+        expect(
+            mergeEdits(base, { ...base, programs: { P2: 9, P4: 1 } }, latest)
+        ).toEqual({ defaultMonths: 24, programs: { P2: 9, P3: 12, P4: 1 } })
+    })
+
+    it('adds and removes single items of a list', () => {
+        expect(
+            mergeEdits(
+                { programs: ['P1', 'P2'] },
+                { programs: ['P2', 'P4'] },
+                { programs: ['P1', 'P2', 'P3'] }
+            )
+        ).toEqual({ programs: ['P2', 'P3', 'P4'] })
+    })
+})
+
+describe('overwritesValue', () => {
+    it('turns the count off and on, keeping other fields', () => {
+        expect(overwritesValue(false, null)).toEqual({ off: true })
+        expect(overwritesValue(true, { off: true, x: 1 })).toEqual({
+            off: false,
+            x: 1,
+        })
     })
 })

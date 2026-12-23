@@ -79,8 +79,9 @@ func TestStoreFillsQueryColumns(t *testing.T) {
 
 // LIKE patterns match the text literally: SQL's wildcards in a search are escaped.
 func TestLikePatternEscapes(t *testing.T) {
-	if got := likePattern(`50%_A\b`); got != `%50\%\_a\\b%` {
-		t.Fatalf("likePattern = %q", got)
+	_, args, _ := valueFilter{uid: "AtAaaaaaaa1", op: "like", value: `50%_A\b`}.sqlCond(kindText)
+	if len(args) != 1 || args[0] != `%50\%\_a\\b%` {
+		t.Fatalf("pattern %q", args)
 	}
 }
 

@@ -3,6 +3,8 @@ package trackerapi
 import (
 	"bytes"
 	"encoding/json"
+	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -97,24 +99,31 @@ func (a *API) programsLocal(uid string, listed func(string) bool) bool {
 // when the hub's answer is not one it may give for central (anything but 200 or 404),
 // so the caller asks central.
 func (a *API) serveLocalFirst(w http.ResponseWriter, r *http.Request, sess *core.Session) bool {
-	buf := &bufferedResponse{header: http.Header{}, status: 200}
+	buf := newBufferedResponse()
 	a.serveLocal(buf, r, sess, nil)
 	if buf.status != http.StatusOK && buf.status != http.StatusNotFound {
 		return false
 	}
-	for k, v := range buf.header {
-		w.Header()[k] = v
-	}
-	w.Header().Set("X-Hub-Mode", "local")
-	w.WriteHeader(buf.status)
-	w.Write(buf.body.Bytes())
+	buf.header.Set("X-Hub-Mode", "local")
+	buf.writeTo(w)
 	return true
 }
 
+// bufferedResponse holds an answer until the hub knows whether to give it.
 type bufferedResponse struct {
 	header http.Header
 	status int
 	body   bytes.Buffer
+}
+
+func newBufferedResponse() *bufferedResponse {
+	return &bufferedResponse{header: http.Header{}, status: http.StatusOK}
+}
+
+func (b *bufferedResponse) writeTo(w http.ResponseWriter) {
+	maps.Copy(w.Header(), b.header)
+	w.WriteHeader(b.status)
+	w.Write(b.body.Bytes())
 }
 
 func (b *bufferedResponse) Header() http.Header         { return b.header }
@@ -161,11 +170,14 @@ func (a *API) record(uid string) string {
 	return o.UID
 }
 
-// fillRefused completes a save of the user's own refused objects with the hub's copy:
+// fillRefused completes a save of the user's own refused objects with the refused values
+// (refusal.ValuesOf), and for a record central never had with the hub's whole copy:
 // Android Capture sends only the fields changed since its last sync, and the hub took
 // the refused version, so a fix of one field would reach central without the others,
 // and a new record would be created from that field alone (FINDINGS.md, "Fixed from
-// Android"). Others' saves go as sent: the hub's copy holds what the author entered.
+// Android"). Of a record central has, the copy's other values are central's own: sent
+// along, they would close an earlier refusal of those fields that nobody decided on.
+// Others' saves go as sent: the hub's copy holds what the author entered.
 func (a *API) fillRefused(sess *core.Session, r *http.Request, body []byte) []byte {
 	var p tracker.M
 	if r.Method != http.MethodPost || strings.TrimSuffix(r.URL.Path, "/") != "/api/tracker" ||
@@ -185,20 +197,21 @@ func (a *API) fillRefused(sess *core.Session, r *http.Request, body []byte) []by
 			asked = true
 		}
 		if slices.Contains(own, it.UID) {
-			it.Data, filled = tracker.Merge(a.H.Index.Full(o), it.Data), true
+			fill, err := a.H.Refusals.ValuesOf(o, sess.UserID)
+			if err != nil {
+				slog.Error("reading the refused values of a record being fixed", "uid", it.UID, "err", err)
+				continue // sent as it is, the refusal stays open
+			}
+			if a.H.Store.NeverOnCentral(it.UID) {
+				fill = tracker.Merge(a.H.Index.Full(o), fill)
+			}
+			it.Data, filled = tracker.Merge(fill, it.Data), true
 		}
 	}
 	if !filled {
 		return body
 	}
-	flat := tracker.M{}
-	for _, it := range items {
-		key := map[string]string{store.KindTrackedEntity: "trackedEntities", store.KindEnrollment: "enrollments",
-			store.KindEvent: "events", store.KindRelationship: "relationships"}[it.Kind]
-		l, _ := flat[key].([]any)
-		flat[key] = append(l, it.Data)
-	}
-	out, err := json.Marshal(flat)
+	out, err := json.Marshal(tracker.Flat(items))
 	if err != nil {
 		return body
 	}

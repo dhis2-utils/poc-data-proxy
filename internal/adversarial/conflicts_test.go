@@ -93,9 +93,30 @@ func (s *scene) changeLog(kind, uid string) []string {
 	return out
 }
 
+// changeLogOn switches central's change log on for a program and its tracked entity
+// type until the test ends. DHIS2 2.43 has a setting for it on both, enableChangeLog,
+// which is off for a newly imported program (review O-28). 2.42 does not have it, and
+// kept both edits.
+func (s *scene) changeLogOn(p tk.Program) {
+	s.t.Helper()
+	for _, path := range []string{"/api/programs/" + p.ID, "/api/trackedEntityTypes/" + p.TET} {
+		var o map[string]any
+		if err := s.Central.JSON("GET", path+"?fields=enableChangeLog", nil, &o); err != nil {
+			s.t.Fatal(err)
+		}
+		if on, ok := o["enableChangeLog"].(bool); ok && !on {
+			s.t.Logf("%s: central's change log is off (enableChangeLog); switched on for this test. Left off, an edit the hub overwrites on central leaves no trace", path)
+			s.SetField(path, "enableChangeLog", true)
+		}
+	}
+}
+
 // C1: the same person, and the same event, edited on central and on the hub offline.
 // Must hold: recorded which edit wins on central and what the hub shows after the
-// pull; neither edit lost without a trace (central's change log).
+// pull; neither edit lost without a trace (central's change log). That trace depends on
+// a setting on 2.43, which the test switches on (changeLogOn): the hub cannot make up
+// for a central that keeps no log (docs/OPERATIONS.md, "Offline edits and newer changes
+// on central").
 //
 // The hub edits the first name; central edits the first and the last name. The hub
 // sends every attribute, as Capture does, so its stale last name goes too. The event:
@@ -118,6 +139,7 @@ func TestC1EditedOnCentralAndOffline(t *testing.T) {
 	if stage == "" || p.SearchAttr == "" {
 		t.Skip("no numeric event value or search attribute in the primary program")
 	}
+	s.changeLogOn(p)
 	last := ""
 	for a := range p.RequiredAttrs {
 		if a != p.SearchAttr {
@@ -168,7 +190,7 @@ func TestC1EditedOnCentralAndOffline(t *testing.T) {
 				k, v = de, "70"
 			}
 			if onCentral[k] != v && !slices.ContainsFunc(log, func(l string) bool { return strings.Contains(l, k) && strings.Contains(l, fmt.Sprintf("%q", v)) }) {
-				t.Errorf("I4: central's edit %s=%q of %s was overwritten without a trace", k, v, x.uid)
+				t.Errorf("I4: central's edit %s=%q of %s was overwritten and is not in central's change log, which is on", k, v, x.uid)
 			}
 		}
 	}

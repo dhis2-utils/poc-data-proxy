@@ -51,6 +51,7 @@ describe('useEnsureAdminEntries', () => {
         api.store['facility-hub-admin'] = {
             accounts: { group: 'G', role: 'R', managers: 'HubGrpMgrs' },
         }
+        api.protect('facility-hub-admin', 'accounts')
         api.groups = ['HubGrpMgrs']
         open()
         await settle()

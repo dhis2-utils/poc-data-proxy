@@ -1,9 +1,12 @@
 package e2e
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/dhis2/facility-hub/internal/core"
 	fc "github.com/dhis2/facility-hub/internal/fakecentral"
+	"github.com/dhis2/facility-hub/internal/tracker"
 )
 
 // A relationship between two persons, entered offline: the hub checks its type against
@@ -82,5 +85,68 @@ func TestFixedPersonReleasesBlockedRelationship(t *testing.T) {
 	}
 	if n := e.app.Hub.Store.CountIssues(); n != 0 {
 		t.Errorf("%d issues stay open after the fix", n)
+	}
+}
+
+// Offline, a clerk without access to the HIV program sees nothing of it on the persons
+// at a relationship's ends after a colleague with access read the same relationship:
+// the hub keeps one copy, with the ends as central gave them to the last reader.
+func TestRelationshipEndsOfHiddenProgram(t *testing.T) {
+	e := newEnv(t)
+	stages := map[string]bool{fc.Stage1: true, fc.Stage2: true, fc.StageHIV: true}
+	e.central.Users["clerk_x"] = &fc.User{UID: "HubUsrClrkX", Username: "clerk_x", OrgUnits: []string{fc.Facility},
+		ProgramRead: true, ProgramWrite: true, NoProgram: map[string]bool{fc.ProgramHIV: true}, StageRead: stages, StageWrite: stages}
+	e.central.Enrol("SeedTe00001", "HivEn000001", fc.ProgramHIV, nil)
+	e.setup()
+	a, b := e.web("nurse_a"), e.web("clerk_x")
+	a.login()
+	b.login()
+	e.sync()
+	first := tracker.M{"attribute": fc.AttrFirstName, "value": "Sia"}
+	hiv := tracker.M{"attribute": fc.AttrHIVID, "value": "HIV-SECRET"}
+	enrollment := func(uid, program string, attrs ...any) tracker.M {
+		return tracker.M{"enrollment": uid, "trackedEntity": "SeedTe00001", "program": program, "attributes": attrs}
+	}
+	// What central gives each of them: the clerk the TB program only.
+	answer := func(attrs, enrollments []any) tracker.M {
+		return tracker.M{"relationships": []any{tracker.M{"relationship": "EndsRel0001", "relationshipType": fc.RelType,
+			"updatedAt": "2026-11-01T00:00:00.000",
+			"from": tracker.M{"trackedEntity": tracker.M{"trackedEntity": "SeedTe00001", "trackedEntityType": fc.TET,
+				"attributes": attrs, "enrollments": enrollments}},
+			"to": tracker.M{"trackedEntity": tracker.M{"trackedEntity": "SeedTe00002", "trackedEntityType": fc.TET}}}}}
+	}
+	tb := enrollment("SeedEn00001", fc.Program, first)
+	for _, r := range []struct {
+		user string
+		ans  tracker.M
+	}{
+		{"clerk_x", answer([]any{first}, []any{tb})},
+		{"nurse_a", answer([]any{first, hiv}, []any{enrollment("SeedEn00001", fc.Program, first, hiv), enrollment("HivEn000001", fc.ProgramHIV, first, hiv)})},
+	} {
+		u, err := e.app.Hub.Store.UserByName(r.user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.app.Hub.StoreCentral(u.ID, r.ans, core.Answer{From: core.Read}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.offline()
+	for _, p := range []string{
+		"/api/tracker/relationships/EndsRel0001?fields=*",
+		"/api/tracker/relationships?trackedEntity=SeedTe00001&fields=*",
+		trackedEntities + "/SeedTe00001?fields=*,relationships[*]",
+		trackedEntities + "/SeedTe00001?program=" + fc.Program + "&fields=*,relationships[*]",
+		trackedEntities + "?program=" + fc.Program + "&orgUnits=" + fc.Facility + "&fields=relationships[*]",
+	} {
+		st, body := b.do("GET", p, nil)
+		if s := string(body); st != 200 || !strings.Contains(s, "EndsRel0001") || !strings.Contains(s, "SeedEn00001") {
+			t.Errorf("clerk, %s: %d %s lacks the relationship or the TB enrollment at its end", p, st, s)
+		} else if strings.Contains(s, "HIV-SECRET") || strings.Contains(s, "HivEn000001") || strings.Contains(s, fc.ProgramHIV) {
+			t.Errorf("clerk, %s shows the HIV program: %s", p, s)
+		}
+		if st, body := a.do("GET", p, nil); st != 200 || !strings.Contains(string(body), "HIV-SECRET") || !strings.Contains(string(body), "HivEn000001") {
+			t.Errorf("nurse, %s: %d %s lacks the HIV program she may read", p, st, body)
+		}
 	}
 }

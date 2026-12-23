@@ -35,13 +35,30 @@ var filterOps = map[string]bool{"eq": true, "ieq": true, "ne": true, "neq": true
 	"ilike": true, "nlike": true, "nilike": true, "sw": true, "ew": true, "in": true, "gt": true, "ge": true,
 	"lt": true, "le": true, "null": true, "!null": true}
 
+// Limits on a client's filters. SQLite refuses an expression nested deeper than 1000
+// (each filter, and each item of a MULTI_TEXT in, nests one or two deeper) and a LIKE
+// pattern over 50 000 bytes, and the client got error 500 with SQLite's text. Apps
+// send a few hundred bytes.
+const (
+	maxFilterLen   = 8 << 10
+	maxFilterTerms = 400
+)
+
 func parseFilters(q url.Values) ([]valueFilter, *APIError) { return parseFilterParam(q, "filter") }
 
 // parseFilterParam reads one filter parameter: "filter", or on events also
 // "filterAttributes" (the person's attributes, as Android sends them).
 func parseFilterParam(q url.Values, param string) ([]valueFilter, *APIError) {
 	var out []valueFilter
+	length := 0
 	for _, raw := range q[param] {
+		if length += len(raw); length > maxFilterLen {
+			return nil, badRequest("%s is longer than %d characters", param, maxFilterLen)
+		}
+		if strings.ContainsRune(raw, 0) {
+			// No stored value holds one (ParsePayload), and SQL text ends at it.
+			return nil, badRequest("%s contains a NUL character", param)
+		}
 		for _, f := range splitUnescaped(raw, ',') {
 			parts := splitUnescaped(f, ':')
 			if !ValidUID(parts[0]) {
@@ -81,6 +98,13 @@ func parseFilterParam(q url.Values, param string) ([]valueFilter, *APIError) {
 				i += 2
 			}
 		}
+	}
+	terms := 0
+	for _, f := range out {
+		terms += len(f.operands())
+	}
+	if terms > maxFilterTerms {
+		return nil, badRequest("%s compares with more than %d values", param, maxFilterTerms)
 	}
 	return out, nil
 }
@@ -341,7 +365,7 @@ func (f valueFilter) sqlCond(k valueKind) (cond string, args []any, negate bool)
 	esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	lx := esc.Replace(strings.ToLower(f.value))
 	if k == kindMulti && op != "null" {
-		return f.sqlMulti(esc), nil, false
+		return "a.value_lc <> '' AND (" + f.sqlMulti(esc) + ")", nil, false
 	}
 	switch op {
 	case "null":
@@ -349,13 +373,13 @@ func (f valueFilter) sqlCond(k valueKind) (cond string, args []any, negate bool)
 	case "!null":
 		return "a.value_lc <> ''", nil, false
 	case "like":
-		return "a.value_lc LIKE ? ESCAPE '\\'", []any{"%" + lx + "%"}, false
+		return "a.value_lc <> '' AND a.value_lc LIKE ? ESCAPE '\\'", []any{"%" + lx + "%"}, false
 	case "nlike":
 		return "a.value_lc <> '' AND a.value_lc NOT LIKE ? ESCAPE '\\'", []any{"%" + lx + "%"}, false
 	case "sw":
-		return "a.value_lc LIKE ? ESCAPE '\\'", []any{lx + "%"}, false
+		return "a.value_lc <> '' AND a.value_lc LIKE ? ESCAPE '\\'", []any{lx + "%"}, false
 	case "ew":
-		return "a.value_lc LIKE ? ESCAPE '\\'", []any{"%" + lx}, false
+		return "a.value_lc <> '' AND a.value_lc LIKE ? ESCAPE '\\'", []any{"%" + lx}, false
 	case "ne":
 		if k.numeric() {
 			return "a.value_lc <> '' AND CAST(a.value_lc AS REAL) <> ?", []any{arg(f.value)}, false
@@ -430,7 +454,7 @@ func (f valueFilter) sqlMulti(esc *strings.Replacer) string {
 	case "eq", "in":
 		return anyEq()
 	case "ne":
-		return "a.value_lc <> '' AND NOT " + anyEq()
+		return "NOT " + anyEq()
 	case "like":
 		return anyLike("%" + esc.Replace(x) + "%")
 	case "sw":
@@ -438,7 +462,7 @@ func (f valueFilter) sqlMulti(esc *strings.Replacer) string {
 	case "ew":
 		return anyLike("%" + esc.Replace(x) + ",%")
 	case "nlike":
-		return "a.value_lc <> '' AND NOT " + anyLike("%"+esc.Replace(x)+"%")
+		return "NOT " + anyLike("%"+esc.Replace(x)+"%")
 	case "!null":
 		return "replace(a.value_lc, ',', '') <> ''"
 	}

@@ -96,10 +96,20 @@ func runApp(t *testing.T, e *tk.Env, user, password, action string, env ...strin
 	if err := json.Unmarshal(b, &r); err != nil {
 		t.Fatalf("%v: %s", err, b)
 	}
-	// 409: the app creating an admin entry that exists, before taking it over.
+	// Answers the app expects and handles: 409, creating an admin entry that exists, before
+	// taking it over; 403, a hub manager adding a new hub's code to accounts, which only
+	// superusers write; 403, a user who may not look up who owns accounts.
 	failed := slices.DeleteFunc(slices.Clone(r.Failed), func(f any) bool {
 		m, _ := f.(map[string]any)
-		return m["status"] == float64(409) && strings.HasPrefix(fmt.Sprint(m["url"]), "/api/dataStore/facility-hub-admin/")
+		url := fmt.Sprint(m["url"])
+		switch m["status"] {
+		case float64(409):
+			return strings.HasPrefix(url, "/api/dataStore/facility-hub-admin/")
+		case float64(403):
+			return m["method"] == "PUT" && url == "/api/dataStore/facility-hub-admin/accounts" ||
+				m["method"] == "GET" && strings.HasPrefix(url, "/api/users/") && strings.HasSuffix(url, "?fields=userRoles[authorities],userGroups[id]")
+		}
+		return false
 	})
 	if r.Login != 200 || r.Exception != "" || len(r.Errors) > 0 || len(failed) > 0 {
 		t.Errorf("%s as %s: login %d, %s, page errors %v, failed requests %v (screenshot in %s)",

@@ -63,3 +63,19 @@ func TestResetKeepsRegistryFields(t *testing.T) {
 		t.Errorf("G6/N23: the reset dropped the entry's tokens: %v", after["tokens"])
 	}
 }
+
+// O-36: a revoked hub is not reset when its unsent changes cannot be counted: they would
+// be lost without a word.
+func TestResetStopsWhenChangesCannotBeCounted(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	h := e.app.Hub
+	h.SetRevoked()
+	id := h.HubID()
+	if _, err := h.Store.DB().Exec(`ALTER TABLE outbox RENAME TO outbox_gone`); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.app.Reset("nurse_a", false); err == nil || h.HubID() != id {
+		t.Errorf("the hub was reset: %v, hub ID %s was %s", err, h.HubID(), id)
+	}
+}

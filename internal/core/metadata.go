@@ -134,14 +134,14 @@ func (h *Hub) CheckMetadataReload(ctx context.Context) error {
 	return nil
 }
 
-// accessChanged moves one user's cutoff: their copies were fetched with their old
-// access (sharing decides what central answers them).
 func sortedIDs(ids []string) []string {
 	out := slices.Clone(ids)
 	slices.Sort(out)
 	return out
 }
 
+// accessChanged moves one user's cutoff: their copies were fetched with their old
+// access (sharing decides what central answers them).
 func (h *Hub) accessChanged(userID int64) {
 	h.Store.SetPrivate(accessChangedAt+strconv.FormatInt(userID, 10), store.Now())
 }

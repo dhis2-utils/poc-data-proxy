@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dhis2/facility-hub/internal/central"
 	"github.com/dhis2/facility-hub/internal/config"
 	"github.com/dhis2/facility-hub/internal/core"
 	fc "github.com/dhis2/facility-hub/internal/fakecentral"
@@ -640,5 +642,31 @@ func TestHubTokenRefusedShownOnTheAdminPage(t *testing.T) {
 	a.login()
 	if _, page := a.do("GET", "/hub/ui", nil); !strings.Contains(string(page), "housekeeping fails") {
 		t.Fatal("the admin page does not say the hub's housekeeping fails")
+	}
+}
+
+// O-10: central's answer to a new token, or to a step of an approval, is cut: an error
+// that says so, not half an answer read as a whole one.
+func TestCutAnswersToTokenAndApproval(t *testing.T) {
+	e := newEnv(t)
+	var cut atomic.Bool
+	e.cutAnswer(&cut, func(r *http.Request) bool {
+		return r.Method == "POST" && r.URL.Path == "/api/apiToken" || r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/api/userRoles/")
+	})
+	e.setup()
+	code := e.app.Hub.AccountCode()
+	cut.Store(true)
+	_, _, err := e.app.Hub.CreatePAT(context.Background(), central.Auth{Username: "nurse_a", Password: fc.Password}, time.Now().Add(time.Hour))
+	if !central.IsNetwork(err) {
+		t.Errorf("a cut answer to a new token: %v", err)
+	}
+	e.online()
+	// A refusal is one though its body is cut: the hub's own renewal then tries its password.
+	_, _, err = e.app.Hub.CreatePAT(context.Background(), central.Auth{Username: "nurse_a", Password: "wrong"}, time.Now().Add(time.Hour))
+	if central.Status(err) != http.StatusUnauthorized {
+		t.Errorf("a cut refusal of a new token: %v", err)
+	}
+	if _, err := e.approveWith(code); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("a cut answer during an approval: %v", err)
 	}
 }

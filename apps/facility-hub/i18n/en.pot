@@ -5,8 +5,8 @@ msgstr ""
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=(n != 1)\n"
-"POT-Creation-Date: 2026-11-17T12:00:12.029Z\n"
-"PO-Revision-Date: 2026-11-17T12:00:12.031Z\n"
+"POT-Creation-Date: 2026-12-22T10:47:49.684Z\n"
+"PO-Revision-Date: 2026-12-22T10:47:49.684Z\n"
 
 msgid "Your session has expired. Reload the page and log in again."
 msgstr "Your session has expired. Reload the page and log in again."
@@ -44,6 +44,19 @@ msgid ""
 msgstr ""
 "The hub takes its account up at its next refresh (within about an hour, "
 "once it is online)."
+
+msgid "The settings do not reach it yet"
+msgstr "The settings do not reach it yet"
+
+msgid ""
+"The hub is approved, but the settings already saved could not be signed for "
+"it, so it ignores them. ({{- error}})"
+msgstr ""
+"The hub is approved, but the settings already saved could not be signed for "
+"it, so it ignores them. ({{- error}})"
+
+msgid "Sign the settings again"
+msgstr "Sign the settings again"
 
 msgid "Close"
 msgstr "Close"
@@ -110,8 +123,34 @@ msgstr ""
 msgid "The hub's own DHIS2 user could not be disabled. Disable it in the Users app."
 msgstr "The hub's own DHIS2 user could not be disabled. Disable it in the Users app."
 
+msgid ""
+"Central holds no move key for this hub, so the hub was not told to drop its "
+"data, which stays encrypted on its disk."
+msgstr ""
+"Central holds no move key for this hub, so the hub was not told to drop its "
+"data, which stays encrypted on its disk."
+
+msgid "Marked revoked, but not finished"
+msgstr "Marked revoked, but not finished"
+
+msgid "Hub revoked"
+msgstr "Hub revoked"
+
+msgid "Hub revoked, but a token may still work"
+msgstr "Hub revoked, but a token may still work"
+
+msgid "Hub revoked, but some tokens may still work"
+msgstr "Hub revoked, but some tokens may still work"
+
 msgid "A lost or stolen hub"
 msgstr "A lost or stolen hub"
+
+msgid ""
+"This hub is marked revoked, but its tokens may still work. Finish to delete "
+"those it lists and disable the hub's own DHIS2 user."
+msgstr ""
+"This hub is marked revoked, but its tokens may still work. Finish to delete "
+"those it lists and disable the hub's own DHIS2 user."
 
 msgid ""
 "Deletes every token the hub lists and marks it revoked. A revoked hub that "
@@ -121,6 +160,9 @@ msgstr ""
 "Deletes every token the hub lists and marks it revoked. A revoked hub that "
 "connects again stops serving data, deletes the tokens it still holds and "
 "sends nothing more."
+
+msgid "Finish revoking"
+msgstr "Finish revoking"
 
 msgid "Revoke all tokens of this hub"
 msgstr "Revoke all tokens of this hub"
@@ -138,11 +180,18 @@ msgstr ""
 msgid "Revoke"
 msgstr "Revoke"
 
+msgid "Not finished"
+msgstr "Not finished"
+
 msgid "Not revoked"
 msgstr "Not revoked"
 
-msgid "Hub revoked"
-msgstr "Hub revoked"
+msgid ""
+"A token that still exists can be deleted by the user who owns it, in their "
+"DHIS2 profile, under personal access tokens."
+msgstr ""
+"A token that still exists can be deleted by the user who owns it, in their "
+"DHIS2 profile, under personal access tokens."
 
 msgid ""
 "Have the hub's users change their passwords now. Tokens the hub did not "
@@ -157,6 +206,16 @@ msgstr ""
 
 msgid "A mistaken replacement"
 msgstr "A mistaken replacement"
+
+msgid ""
+"This hub is active again, but {{- id}}, the hub that replaced it, is not "
+"retired yet. Finish to retire it."
+msgstr ""
+"This hub is active again, but {{- id}}, the hub that replaced it, is not "
+"retired yet. Finish to retire it."
+
+msgid "Finish undoing"
+msgstr "Finish undoing"
 
 msgid "Undo this replacement"
 msgstr "Undo this replacement"
@@ -263,6 +322,92 @@ msgstr "Settings"
 
 msgid "Collapse menu"
 msgstr "Collapse menu"
+
+msgid "Reading its registry entry"
+msgstr "Reading its registry entry"
+
+msgid "Not waiting for an account"
+msgstr "Not waiting for an account"
+
+msgid "Not active"
+msgstr "Not active"
+
+msgid "No facility"
+msgstr "No facility"
+
+msgid "No key to hand the account over with"
+msgstr "No key to hand the account over with"
+
+msgid ""
+"The code is not the one for this hub's key and facility. Ask the facility "
+"to read it again from the hub's page."
+msgstr ""
+"The code is not the one for this hub's key and facility. Ask the facility "
+"to read it again from the hub's page."
+
+msgid "Removing its old move key"
+msgstr "Removing its old move key"
+
+msgid "Making the entry for its move key"
+msgstr "Making the entry for its move key"
+
+msgid "Reading that entry"
+msgstr "Reading that entry"
+
+msgid "Limiting its move key to the hub managers"
+msgstr "Limiting its move key to the hub managers"
+
+msgid "Keeping its move key"
+msgstr "Keeping its move key"
+
+msgid "Reading its registry entry again"
+msgstr "Reading its registry entry again"
+
+msgid ""
+"Its entry changed meanwhile (another approval?). Ask the facility for the "
+"code again."
+msgstr ""
+"Its entry changed meanwhile (another approval?). Ask the facility for the "
+"code again."
+
+msgid "Handing the account over"
+msgstr "Handing the account over"
+
+msgid "Reading the hub account role"
+msgstr "Reading the hub account role"
+
+msgid "The hub account role has authorities ({{- list}}). It must have none."
+msgstr "The hub account role has authorities ({{- list}}). It must have none."
+
+msgid "Looking for its account"
+msgstr "Looking for its account"
+
+msgid ""
+"Its existing account is disabled. Enable it first if the hub should have it "
+"back."
+msgstr ""
+"Its existing account is disabled. Enable it first if the hub should have it "
+"back."
+
+msgid ""
+"Its existing account is not assigned to its facility only (capture, data "
+"view and search). Correct it, then approve again."
+msgstr ""
+"Its existing account is not assigned to its facility only (capture, data "
+"view and search). Correct it, then approve again."
+
+msgid ""
+"Its existing account has authorities ({{- list}}). Give it only the hub "
+"account role, then approve again."
+msgstr ""
+"Its existing account has authorities ({{- list}}). Give it only the hub "
+"account role, then approve again."
+
+msgid "Giving its existing account a new password"
+msgstr "Giving its existing account a new password"
+
+msgid "Creating its account"
+msgstr "Creating its account"
 
 msgid "Never reported"
 msgstr "Never reported"
@@ -401,11 +546,44 @@ msgstr "Fixed by the author"
 msgid "Fixed on central"
 msgstr "Fixed on central"
 
+msgid "Closed by a hub manager"
+msgstr "Closed by a hub manager"
+
 msgid "Fixed by nobody"
 msgstr "Fixed by nobody"
 
 msgid "Closes with the record it belongs to"
 msgstr "Closes with the record it belongs to"
+
+msgid ""
+"Central gave this save no answer for a day, while it answered other "
+"requests, and may have taken it all the same. A hub manager resends it to "
+"get an answer."
+msgstr ""
+"Central gave this save no answer for a day, while it answered other "
+"requests, and may have taken it all the same. A hub manager resends it to "
+"get an answer."
+
+msgid ""
+"The save is damaged on the hub's disk and cannot be sent, not even with "
+"Resend. Its author checks the record on central and enters what is missing, "
+"then a hub manager discards the damaged save."
+msgstr ""
+"The save is damaged on the hub's disk and cannot be sent, not even with "
+"Resend. Its author checks the record on central and enters what is missing, "
+"then a hub manager discards the damaged save."
+
+msgid "Other requests were saved at the same time and replaced this one. Try again."
+msgstr "Other requests were saved at the same time and replaced this one. Try again."
+
+msgid ""
+"Nothing was revoked, because the hub's move key could not be read ({{- "
+"error}}). Without it the hub ignores the revocation. Try again, or ask a "
+"superuser."
+msgstr ""
+"Nothing was revoked, because the hub's move key could not be read ({{- "
+"error}}). Without it the hub ignores the revocation. Try again, or ask a "
+"superuser."
 
 msgid "This hub was not retired by a replacement."
 msgstr "This hub was not retired by a replacement."
@@ -434,6 +612,9 @@ msgstr "{{percent}} % of hubs"
 
 msgid "Could not load the hubs"
 msgstr "Could not load the hubs"
+
+msgid "Could not refresh"
+msgstr "Could not refresh"
 
 msgid "Hub accounts not set up"
 msgstr "Hub accounts not set up"
@@ -671,10 +852,10 @@ msgstr "Open in Capture"
 
 msgid ""
 "Superseded. Central changed the record since, and the hub shows central's "
-"version. Resend its group on the Refusals page, or discard it."
+"version. Resend its group on the Refused saves page, or discard it."
 msgstr ""
 "Superseded. Central changed the record since, and the hub shows central's "
-"version. Resend its group on the Refusals page, or discard it."
+"version. Resend its group on the Refused saves page, or discard it."
 
 msgid "working"
 msgstr "working"
@@ -745,6 +926,9 @@ msgstr "Token of"
 
 msgid "Flags"
 msgstr "Flags"
+
+msgid "The planned move was changed meanwhile. Check it and try again."
+msgstr "The planned move was changed meanwhile. Check it and try again."
 
 msgid "Central runs on https - hubs only move to an https address"
 msgstr "Central runs on https - hubs only move to an https address"
@@ -1025,6 +1209,23 @@ msgstr "Hub owners group"
 msgid "Save"
 msgstr "Save"
 
+msgid "Not saved, or not shared"
+msgstr "Not saved, or not shared"
+
+msgid "Not yet shared with the hub managers group"
+msgstr "Not yet shared with the hub managers group"
+
+msgid ""
+"Hub managers cannot use these entries on central – {{- entries}}. Save here "
+"to share them. An entry that stays in this list can be changed by any user, "
+"so check its value and protect it first, by saving it on its own page or "
+"with sharing."
+msgstr ""
+"Hub managers cannot use these entries on central – {{- entries}}. Save here "
+"to share them. An entry that stays in this list can be changed by any user, "
+"so check its value and protect it first, by saving it on its own page or "
+"with sharing."
+
 msgid "A whole number from {{- min}} to {{- max}}"
 msgstr "A whole number from {{- min}} to {{- max}}"
 
@@ -1186,6 +1387,22 @@ msgstr "By generated attribute"
 
 msgid "Add an attribute"
 msgstr "Add an attribute"
+
+msgid ""
+"Before sending one offline edit in ten, each hub checks whether central "
+"changed the record since, and counts the save if so. A hub's page shows the "
+"count and the latest cases, with the record and its author, but no values. "
+"Nothing is held back. Turn it off if staff names on central are a concern, "
+"or to save requests."
+msgstr ""
+"Before sending one offline edit in ten, each hub checks whether central "
+"changed the record since, and counts the save if so. A hub's page shows the "
+"count and the latest cases, with the record and its author, but no values. "
+"Nothing is held back. Turn it off if staff names on central are a concern, "
+"or to save requests."
+
+msgid "Count offline saves that replace a newer change"
+msgstr "Count offline saves that replace a newer change"
 
 msgid "Could not read the settings"
 msgstr "Could not read the settings"

@@ -1,5 +1,5 @@
 import i18n from '@dhis2/d2-i18n'
-import { signedValue } from './adminEntry'
+import { signedValue, vouched } from './adminEntry'
 import { Api, ApiError, getOrNull } from '@/hubaccount/api'
 import { fromBase64, newPassword } from '@/hubaccount/codes'
 
@@ -21,6 +21,8 @@ export type Registry = {
     tokens?: string[]
     revokedBy?: string
     revokedAt?: string
+    /** When a revocation was seen through: every token tried, the hub's user disabled. */
+    revokeFinishedAt?: string
     /** The status the hub acts on, signed with its move key (approved hubs only). */
     signedStatus?: Record<string, unknown>
     /** The hub that replaced this one, or "reset" (reset on the hub) or "undo". */
@@ -32,6 +34,56 @@ export type Registry = {
     /** A replacement of this hub that a manager undid. */
     undone?: { by: string; at: string; retiredBy: string }
     [field: string]: unknown
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> =>
+    v !== null && typeof v === 'object' && !Array.isArray(v)
+
+/**
+ * A registry entry as the pages show it: hub owners write the registry, and one field
+ * of another type than expected must not take the whole hub list down (review O-39).
+ * Such a field is left out. Never written back.
+ */
+export const cleanRegistry = (v: unknown): Registry => {
+    if (!isObject(v)) {
+        return {}
+    }
+    const out: Registry = { ...v }
+    for (const k of [
+        'hubId',
+        'facility',
+        'facilityName',
+        'status',
+        'setupBy',
+        'setupAt',
+        'hubVersion',
+        'hubTokenOwner',
+        'boxKey',
+        'revokedBy',
+        'revokedAt',
+        'revokeFinishedAt',
+        'retiredBy',
+        'retiredByUser',
+        'retiredAt',
+    ]) {
+        if (typeof out[k] !== 'string') {
+            delete out[k]
+        }
+    }
+    for (const k of ['tokens', 'replaces']) {
+        const list = out[k]
+        if (!Array.isArray(list) || list.some((x) => typeof x !== 'string')) {
+            delete out[k]
+        }
+    }
+    const undone = out.undone
+    if (
+        !isObject(undone) ||
+        ['by', 'at', 'retiredBy'].some((k) => typeof undone[k] !== 'string')
+    ) {
+        delete out.undone
+    }
+    return out
 }
 
 /** Whether a hub no longer works for its facility: retired, or its tokens revoked. */
@@ -48,27 +100,55 @@ export const replacedBy = (r: Registry): string | undefined =>
         : undefined
 
 /**
+ * The hub that replaced this one, when a manager began to undo that and the replacing
+ * hub is still to be retired (review O-30).
+ */
+export const undoneBy = (r: Registry): string | undefined =>
+    retiredEntry(r) ? undefined : r.undone?.retiredBy || undefined
+
+/** Whether a revocation of this hub was cut short (review O-29). */
+export const revokeUnfinished = (r: Registry) =>
+    r.status === 'revoked' && !r.revokeFinishedAt
+
+/**
  * The entry of a hub whose tokens a manager revoked (every other field kept). An
  * approved hub acts only on signedStatus, signed with its move key (review R-23); the
  * plain status is for the app and for hubs without one.
  */
 export const revokedEntry = (
     r: Registry,
-    { by, at, moveKey }: { by: string; at: string; moveKey?: Uint8Array }
-): Registry => ({
-    ...r,
-    status: 'revoked',
-    revokedBy: by,
-    revokedAt: at,
-    ...(r.hubId &&
-        moveKey && {
-            signedStatus: signedValue(
-                { status: 'revoked', by, at },
-                `facility-hub-registry/${r.hubId}`,
-                new Map([[r.hubId, moveKey]])
-            ),
+    { by, at, sign }: { by: string; at: string; sign?: Signer }
+): Registry => {
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const { revokeFinishedAt, ...rest } = r
+    return {
+        ...rest,
+        status: 'revoked',
+        revokedBy: by,
+        revokedAt: at,
+        ...(sign && {
+            signedStatus: signStatus({ status: 'revoked', by, at }, r, sign),
         }),
-})
+    }
+}
+
+type Signer = { hubId: string; moveKey: Uint8Array; now?: Date }
+
+// status signed for the hub, dated after the signed status r holds, if any.
+const signStatus = (
+    status: Record<string, unknown>,
+    r: Registry,
+    { hubId, moveKey, now }: Signer
+) => {
+    const kind = `facility-hub-registry/${hubId}`
+    const keys = new Map([[hubId, moveKey]])
+    const last = r.signedStatus
+    return signedValue(status, kind, {
+        keys,
+        previous: last && vouched(last, kind, keys) ? last.issued : undefined,
+        now,
+    })
+}
 
 /**
  * Both entries after undoing a replacement (spec 2026-10-20, section 3): the old hub
@@ -115,62 +195,111 @@ export type RevokeResult = {
      * refused), none (the hub has no account of its own) or failed.
      */
     account: 'disabled' | 'password' | 'none' | 'failed'
+    /** The hub has an account of its own but no key on central: it was not told. */
+    unsigned: boolean
+    /** False when something is left to try again. */
+    finished: boolean
 }
+
+// The hub's move key, or undefined when central holds none for it (a hub not approved,
+// or an approval cut short). Throws when central does not say: revoking without the key
+// would leave an approved hub that ignores it (review O-29).
+const readMoveKey = async (
+    api: Api,
+    hubId: string
+): Promise<Uint8Array | undefined> => {
+    try {
+        const v = await getOrNull<{ moveKey?: string }>(
+            api,
+            `/dataStore/facility-hub-keys/${encodeURIComponent(hubId)}`
+        )
+        const key = fromBase64(v?.moveKey ?? '')
+        return key.length === 32 ? key : undefined
+    } catch (e) {
+        throw new Error(
+            i18n.t(
+                "Nothing was revoked, because the hub's move key could not be read ({{- error}}). Without it the hub ignores the revocation. Try again, or ask a superuser.",
+                { error: (e as Error).message }
+            )
+        )
+    }
+}
+
+// Whether central refused one request, and the next may still work: not when the
+// connection or the session is gone.
+const refusal = (e: unknown): e is ApiError =>
+    e instanceof ApiError && e.status !== 401
 
 /**
  * Revokes a hub's tokens (spec 2026-10-20, section 2): marks the entry revoked, signed
- * for the hub when the user can read its move key, then deletes each token it lists,
+ * for the hub when central holds its move key, then deletes each token it lists,
  * then disables the hub's own user, whose password the hub holds. Revoked first, so a
  * hub that syncs meanwhile still reads it with its own token and drops what it holds.
  * Central answers 404 for a token that is gone or not shared with the user: such
  * tokens are counted, not fatal. A hub manager may disable the users of their own org
- * units (checked on 2.42 and 2.43, 11 November 2026).
+ * units (checked on 2.42 and 2.43, 11 November 2026). Safe to repeat: revokeFinishedAt
+ * is written last, and until then the app offers to finish.
  */
 export const revokeTokens = async (
     api: Api,
     hubId: string,
     { by, at }: { by: string; at: string }
 ): Promise<RevokeResult> => {
+    const moveKey = await readMoveKey(api, hubId)
     const entry = await read(api, hubId)
-    const key = await getOrNull<{ moveKey?: string }>(
-        api,
-        `/dataStore/facility-hub-keys/${encodeURIComponent(hubId)}`
-    ).catch(() => null)
-    const moveKey = fromBase64(key?.moveKey ?? '')
+    const again = entry.status === 'revoked'
     await api.request(
         'PUT',
         entryPath(hubId),
-        revokedEntry(
-            { hubId, ...entry },
-            { by, at, moveKey: moveKey.length === 32 ? moveKey : undefined }
-        )
+        revokedEntry(entry, {
+            // Who revoked it first stays.
+            by: (again && entry.revokedBy) || by,
+            at: (again && entry.revokedAt) || at,
+            sign: moveKey && { hubId, moveKey, now: api.now?.() },
+        })
     )
-    const tokens = entry.tokens ?? []
+    const tokens = Array.isArray(entry.tokens) ? entry.tokens : []
     const failed: string[] = []
+    let finished = true
     for (const t of tokens) {
         try {
             await api.request('DELETE', `/apiToken/${encodeURIComponent(t)}`)
         } catch (e) {
-            if (!(e instanceof ApiError)) {
+            if (!refusal(e)) {
                 throw e
             }
             failed.push(t)
+            finished &&= e.status === 404
         }
+    }
+    const account = await disableAccount(api, hubId)
+    finished &&= account !== 'failed'
+    if (finished) {
+        await api.request('PUT', entryPath(hubId), {
+            ...(await read(api, hubId)),
+            revokeFinishedAt: at,
+        })
     }
     return {
         listed: tokens.length,
         deleted: tokens.length - failed.length,
         failed,
-        account: await disableAccount(api, hubId),
+        account,
+        unsigned: !moveKey && account !== 'none',
+        finished,
     }
 }
 
 // disableAccount disables the hub's own user (named as the hub), or gives it a new
-// random password if disabling is refused.
+// random password if disabling is refused. Hub owners write the registry, so its key is
+// a hub's ID only if it looks like one: another name may be a colleague's (review O-39).
 const disableAccount = async (
     api: Api,
     hubId: string
 ): Promise<RevokeResult['account']> => {
+    if (!hubId.startsWith('hub-')) {
+        return 'none'
+    }
     try {
         const found = (await api.request(
             'GET',
@@ -184,7 +313,7 @@ const disableAccount = async (
             await api.request('POST', `/users/${id}/disabled`)
             return 'disabled'
         } catch (e) {
-            if (!(e instanceof ApiError)) {
+            if (!refusal(e)) {
                 throw e
             }
         }
@@ -196,7 +325,7 @@ const disableAccount = async (
         )
         return 'password'
     } catch (e) {
-        if (!(e instanceof ApiError)) {
+        if (!refusal(e)) {
             throw e
         }
         return 'failed'
@@ -204,8 +333,9 @@ const disableAccount = async (
 }
 
 /**
- * Undoes a mistaken replacement (spec 2026-10-20, section 3). The replacing hub is
- * retired first: if that fails, the facility keeps one active hub.
+ * Undoes a mistaken replacement (spec 2026-10-20, section 3). The old hub is made
+ * active first: cut short, it leaves the facility two active hubs, not none, and doing
+ * it again retires the replacing one (review O-30).
  */
 export const undoReplacement = async (
     api: Api,
@@ -213,7 +343,7 @@ export const undoReplacement = async (
     { by, at }: { by: string; at: string }
 ) => {
     const old = await read(api, oldId)
-    const newId = replacedBy(old)
+    const newId = replacedBy(old) ?? undoneBy(old)
     if (!newId) {
         throw new Error(i18n.t('This hub was not retired by a replacement.'))
     }
@@ -227,6 +357,8 @@ export const undoReplacement = async (
         )
     }
     const next = undoneEntries(old, replacing, { by, at })
+    if (replacedBy(old)) {
+        await api.request('PUT', entryPath(oldId), next.old)
+    }
     await api.request('PUT', entryPath(newId), next.replacing)
-    await api.request('PUT', entryPath(oldId), next.old)
 }

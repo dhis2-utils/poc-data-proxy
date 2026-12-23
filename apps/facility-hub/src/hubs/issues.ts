@@ -4,9 +4,11 @@ import i18n from '@dhis2/d2-i18n'
  * Who closes a refused change, by error code (docs/design/
  * 2026-11-04-refused-changes.md, "Refusals by who can fix them"): the author by editing
  * again; a supervisor or admin on central; or nobody, because central has deleted the
- * target. A change blocked by a refused parent (E5000, "blocked by") closes with it.
+ * target. A change blocked by a refused parent (E5000, "blocked by") closes with it. One
+ * the hub refused itself, with nothing wrong on central or in the values, takes a hub
+ * manager's Resend or Discard (hubCodeText says which).
  */
-export type Closer = 'author' | 'central' | 'nobody' | 'parent'
+export type Closer = 'author' | 'central' | 'manager' | 'nobody' | 'parent'
 
 const codes: Record<Closer, string[]> = {
     author: [
@@ -47,6 +49,7 @@ const codes: Record<Closer, string[]> = {
         'E2031',
         'E1100',
     ],
+    manager: ['NO_ANSWER', 'DAMAGED'],
     nobody: ['E1082', 'E1113', 'E1114', 'E4017'],
     parent: ['E5000'],
 }
@@ -79,9 +82,30 @@ export const closerText = (c: Closer): string =>
     ({
         author: i18n.t('Fixed by the author'),
         central: i18n.t('Fixed on central'),
+        manager: i18n.t('Closed by a hub manager'),
         nobody: i18n.t('Fixed by nobody'),
         parent: i18n.t('Closes with the record it belongs to'),
     })[c]
+
+/**
+ * What happened, and what to do, for the codes of saves the hub refused itself
+ * (internal/tracker/model.go); undefined for central's codes, which come with a message.
+ * NO_LOGIN is explained at the top of the Refused saves page.
+ */
+export const hubCodeText = (code: string): string | undefined => {
+    switch (code) {
+        case 'NO_ANSWER':
+            return i18n.t(
+                'Central gave this save no answer for a day, while it answered other requests, and may have taken it all the same. A hub manager resends it to get an answer.'
+            )
+        // A new save of the record does not close it: the hub cannot tell which fields
+        // the damaged one held.
+        case 'DAMAGED':
+            return i18n.t(
+                "The save is damaged on the hub's disk and cannot be sent, not even with Resend. Its author checks the record on central and enters what is missing, then a hub manager discards the damaged save."
+            )
+    }
+}
 
 /**
  * A link that opens a refused record in Capture on central, or undefined for kinds

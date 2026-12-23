@@ -2,7 +2,8 @@
 // (dataEntry/dataValues), cell edits (dataValues), completion
 // (dataEntry/dataSetCompletion), and refuses file values and min-max edits offline.
 // Online with an empty outbox it passes them to central; otherwise it answers from
-// the store and queues edits as their authors (core.PassThrough).
+// the store and queues edits as their authors (core.PassThrough). It also answers
+// itself about what the user's own waiting edits touch (ownEditWaits).
 package aggregateapi
 
 import (
@@ -15,6 +16,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/dhis2/facility-hub/internal/aggregate"
@@ -62,7 +64,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.H.WebError(w, http.StatusRequestEntityTooLarge, "request body too large or unreadable", "")
 		return
 	}
-	if sess == nil || a.H.PassThrough() {
+	if sess == nil || (a.H.PassThrough() && !a.ownEditWaits(r, body, sess)) {
 		var up central.Auth
 		if sess != nil {
 			up = a.Proxy.Upstream(sess)
@@ -266,14 +268,18 @@ func (a *API) edit(w http.ResponseWriter, r *http.Request, body []byte, sess *co
 }
 
 // lock is the form's lock for the user now (central's answer, if fetched, then
-// expiry and input periods).
+// expiry and input periods). A stored form that cannot be read is locked: central's
+// lock on it is not known.
 func (a *API) lock(acc *aggregate.Access, d *aggregate.DataSet, k aggregate.FormKey, per aggregate.Period) string {
 	centralLock := ""
-	if f, _ := a.H.Store.GetAggForm(k.String()); f != nil {
+	if f, err := a.H.Store.GetAggForm(k.String()); err != nil {
+		return aggregate.Locked
+	} else if f != nil {
 		var form aggregate.Form
-		if json.Unmarshal(f.Body, &form) == nil {
-			centralLock, _ = form["lockStatus"].(string)
+		if json.Unmarshal(f.Body, &form) != nil {
+			return aggregate.Locked
 		}
+		centralLock, _ = form["lockStatus"].(string)
 	}
 	return aggregate.LockStatus(d, per, a.H.CentralNow(), acc.Bypass, centralLock)
 }
@@ -364,18 +370,42 @@ func (a *API) complete(w http.ResponseWriter, body []byte, sess *core.Session, a
 	}
 }
 
-// learn puts a write central accepted into the stored form, so a value entered just
-// before an outage is shown offline (as tracker's online writes are). The form is
-// fetched again at the next pull.
-func (a *API) learn(r *http.Request, body []byte, sess *core.Session) {
-	acc := a.H.AggAccess(sess.UserID)
-	if acc == nil || !a.H.Store.Unlocked() {
-		return
+// ownEditWaits reports whether a request is about something the user has an edit of
+// waiting: a form they read or complete, or a cell they edit. That edit can wait for days
+// behind a colleague's who must log in, while the hub passes requests to central
+// (review O-14). Central would show the user a form without it, and it would later
+// overwrite what they correct there; answered here, the correction replaces it or
+// goes after it.
+func (a *API) ownEditWaits(r *http.Request, body []byte, sess *core.Session) bool {
+	if !slices.Contains(OfflineRoutes, r.Method+" "+r.URL.Path) || a.H.Retired() {
+		return false
 	}
+	acc := a.H.AggAccess(sess.UserID)
+	if acc == nil || !a.H.Store.Unlocked() || !a.H.Access(sess.UserID).InFacility(a.H.FacilityPath()) {
+		return false
+	}
+	ed, _ := a.requested(r, body, sess, acc)
+	if ed == nil {
+		return false
+	}
+	uid := ed.Form.String()
+	if ed.DataElement != "" {
+		uid += "|" + ed.DataElement + "|" + ed.COC
+	}
+	return a.H.Store.UserHasPendingFor(sess.UserID, uid)
+}
+
+// requested reads the form a request is about, and the edit it makes (none for
+// reading the form). It returns nil if the hub does not keep that form for the user.
+func (a *API) requested(r *http.Request, body []byte, sess *core.Session, acc *aggregate.Access) (*aggregate.Edit, *aggregate.DataSet) {
 	ed := &aggregate.Edit{By: sess.Username, At: a.H.CentralTime(a.H.CentralNow())}
 	var cc string
 	var cp []string
 	switch r.URL.Path {
+	case "/api/dataEntry/dataValues":
+		q := r.URL.Query()
+		cc, cp = q.Get("cc"), splitCP(q.Get("cp"))
+		ed.Form = aggregate.FormKey{DataSet: q.Get("ds"), Period: q.Get("pe"), OrgUnit: q.Get("ou")}
 	case "/api/dataValues":
 		q := params(r, body)
 		cc, cp = q.Get("cc"), splitCP(q.Get("cp"))
@@ -394,7 +424,7 @@ func (a *API) learn(r *http.Request, body []byte, sess *core.Session) {
 			f := q.Get("followUp") == "true"
 			ed.FollowUp = &f
 		default:
-			return
+			return nil, nil
 		}
 	case "/api/dataEntry/dataSetCompletion":
 		var req struct {
@@ -408,7 +438,7 @@ func (a *API) learn(r *http.Request, body []byte, sess *core.Session) {
 			Completed bool `json:"completed"`
 		}
 		if json.Unmarshal(body, &req) != nil {
-			return
+			return nil, nil
 		}
 		if req.Attribute != nil {
 			cc, cp = req.Attribute.Combo, req.Attribute.Options
@@ -416,18 +446,33 @@ func (a *API) learn(r *http.Request, body []byte, sess *core.Session) {
 		ed.Op, ed.Completed = aggregate.OpComplete, req.Completed
 		ed.Form = aggregate.FormKey{DataSet: req.DataSet, Period: req.Period, OrgUnit: req.OrgUnit}
 	default:
-		return
+		return nil, nil
 	}
 	d := acc.DataSets[ed.Form.DataSet]
 	if d == nil || ed.Form.OrgUnit != a.H.Facility() {
-		return
+		return nil, nil
 	}
 	aoc, ok := acc.AOC(d, cc, cp)
 	if !ok {
-		return
+		return nil, nil
 	}
 	ed.Form.AOC = aoc
 	if _, in := aggregate.InWindow(d, a.H.CentralNow(), a.H.AggRetention().For(d.ID), ed.Form.Period); !in {
+		return nil, nil
+	}
+	return ed, d
+}
+
+// learn puts a write central accepted into the stored form, so a value entered just
+// before an outage is shown offline (as tracker's online writes are). The form is
+// fetched again at the next pull.
+func (a *API) learn(r *http.Request, body []byte, sess *core.Session) {
+	acc := a.H.AggAccess(sess.UserID)
+	if acc == nil || !a.H.Store.Unlocked() {
+		return
+	}
+	ed, d := a.requested(r, body, sess, acc)
+	if ed == nil || ed.Op == "" {
 		return
 	}
 	key := ed.Form.String()
@@ -441,9 +486,9 @@ func (a *API) learn(r *http.Request, body []byte, sess *core.Session) {
 			return
 		}
 	} else {
-		f = &store.AggForm{Key: key, DataSet: ed.Form.DataSet, Period: ed.Form.Period, OrgUnit: ed.Form.OrgUnit, AOC: aoc}
+		f = &store.AggForm{Key: key, DataSet: ed.Form.DataSet, Period: ed.Form.Period, OrgUnit: ed.Form.OrgUnit, AOC: ed.Form.AOC}
 	}
-	combo, opts, _ := acc.Attribute(d, aoc)
+	combo, opts, _ := acc.Attribute(d, ed.Form.AOC)
 	form.Apply(ed, combo, opts)
 	f.Body, _ = json.Marshal(form)
 	f.FetchedAt = store.Now()

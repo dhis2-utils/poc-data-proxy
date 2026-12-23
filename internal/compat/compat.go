@@ -24,8 +24,6 @@ type API interface {
 	// persisted, and the error reports per rejected UID. An object in neither set was
 	// not persisted because something it depends on failed.
 	TrackerResult(status int, body []byte) (persisted map[string]bool, errs map[string][]tracker.ErrorReport, err error)
-	// NotFound renders the 404 for a single-object tracker GET.
-	NotFound(kind, uid string) any
 	// LoginSuccess renders the hub's /api/auth/login answer for offline login.
 	LoginSuccess(redirectURL string) any
 	LoginFailure() (int, any)

@@ -22,6 +22,26 @@ func TestVerify(t *testing.T) {
 	}
 }
 
+// A release that changes the release key trusts the old key and the new one (O-38).
+func TestVerifyWithSeveralKeys(t *testing.T) {
+	msg := []byte(`{"version":"0.3.0"}`)
+	var pubs, sigs []string
+	for range 3 {
+		pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+		pubs = append(pubs, base64.StdEncoding.EncodeToString(pub))
+		sigs = append(sigs, base64.StdEncoding.EncodeToString(ed25519.Sign(priv, msg)))
+	}
+	trusted := pubs[0] + "," + pubs[1]
+	for i, want := range []bool{true, true, false} {
+		if Verify(trusted, msg, []byte(sigs[i])) != want {
+			t.Errorf("signed with key %d: %v, want %v", i+1, !want, want)
+		}
+	}
+	if Verify(",", msg, []byte(sigs[0])) {
+		t.Error("accepted with no key")
+	}
+}
+
 func TestCompareVersions(t *testing.T) {
 	for _, c := range []struct {
 		a, b string

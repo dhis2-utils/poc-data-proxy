@@ -103,12 +103,6 @@ func (v42) WebMessage(status int, message, errorCode string) any {
 	return m
 }
 
-func (v v42) NotFound(kind, uid string) any {
-	name := map[string]string{"trackedEntity": "TrackedEntity", "enrollment": "Enrollment", "event": "Event",
-		"relationship": "Relationship"}[kind]
-	return v.WebMessage(404, fmt.Sprintf("%s with id %s could not be found.", name, uid), "E1005")
-}
-
 type importReport struct {
 	Status           string `json:"status"`
 	ValidationReport struct {

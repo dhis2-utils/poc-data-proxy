@@ -3,9 +3,13 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
+
+	"github.com/dhis2/facility-hub/internal/hubcrypto"
 )
 
 // Outbox entry kinds.
@@ -43,13 +47,36 @@ type OutboxEntry struct {
 	// string ("skipSideEffects=true"); empty for none.
 	Params string
 	Kind   string // OutboxTracker, OutboxAggregate or OutboxNote
+	// UnansweredAt is when central last gave the entry no answer about its objects, "" when
+	// it was not sent yet or answered since (NoteUnanswered).
+	UnansweredAt string
+	// Damaged says why the payload cannot be read (hubcrypto.ErrDecrypt), nil when it can.
+	Damaged error
 }
 
+// What became of an object of a tracker entry. The push sends the waiting ones only,
+// whatever other saves of the object did meanwhile (review O-05). Aggregate edits and
+// notes leave their rows waiting: their entry's state says it all.
+const (
+	ObjectWaiting = ""
+	ObjectRefused = "refused" // or blocked: its issue is open
+	ObjectDone    = "done"    // accepted by central, covered by a later save, or discarded
+)
+
 // OutboxRef is an object UID + kind in an outbox entry. Created: the entry creates the
-// object on this hub; cleared once central accepts the object (AcceptedByCentral).
+// object on this hub, or stands for one that did (DiscardOutbox); cleared once central
+// accepts the object (AcceptObject). State:
+// what became of it, so that a save restored from the USB stick sends only what waits.
 type OutboxRef struct {
 	UID, Kind string
-	Created   bool `json:"created,omitempty"`
+	Created   bool   `json:"created,omitempty"`
+	State     string `json:"state,omitempty"`
+}
+
+// OutboxObject is one object of one save: what a refusal, a Resend and a Discard are about.
+type OutboxObject struct {
+	Seq int64
+	UID string
 }
 
 // AppendOutbox adds an entry and returns its seq. dependsOn is 0 for none.
@@ -65,11 +92,7 @@ func (s *Store) AppendOutbox(tx *sql.Tx, userID int64, payload []byte, params st
 		return 0, err
 	}
 	seq, _ := res.LastInsertId()
-	ct, err := s.Seal(fmt.Sprintf("outbox:%d", seq), payload)
-	if err != nil {
-		return 0, err
-	}
-	if _, err := tx.Exec(`UPDATE outbox SET payload_enc=? WHERE seq=?`, ct, seq); err != nil {
+	if err := s.ReplaceTrackerPayload(tx, seq, payload); err != nil {
 		return 0, err
 	}
 	for _, r := range refs {
@@ -80,11 +103,124 @@ func (s *Store) AppendOutbox(tx *sql.Tx, userID int64, payload []byte, params st
 	return seq, nil
 }
 
-// AcceptedByCentral records that central accepted a save of uid: it is no longer an
-// object only this hub has.
-func (s *Store) AcceptedByCentral(uid string) error {
-	_, err := s.write(`UPDATE outbox_objects SET created = 0 WHERE uid = ? AND created = 1`, uid)
-	return err
+// SavedOnline stands for the entry of a save that went to central without the outbox:
+// it is later than every entry.
+const SavedOnline int64 = math.MaxInt64
+
+// AcceptObject records, in one transaction, that central accepted uid from entry seq (or
+// SavedOnline): the entry is done with it, it is no longer an object only this hub has,
+// and the refused saves of it that this one covers close (refusal.Accepted).
+func (s *Store) AcceptObject(seq int64, uid string, covered []int64) error {
+	return s.Tx(context.Background(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`UPDATE outbox_objects SET created = 0 WHERE uid = ? AND created = 1`, uid); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE outbox_objects SET state = ? WHERE seq = ? AND uid = ?`, ObjectDone, seq, uid); err != nil {
+			return err
+		}
+		for _, c := range covered {
+			if _, _, err := closeRefused(tx, OutboxObject{c, uid}, OutboxSynced); err != nil {
+				return err
+			}
+		}
+		return s.settleObject(tx, uid)
+	})
+}
+
+// closeRefused marks a refused object of an entry done, and the entry as state once
+// nothing in it is refused any more. An aggregate edit or a note has no refused object:
+// its entry closes. It reports whether it closed the object's refusal, and the entry.
+func closeRefused(tx *sql.Tx, o OutboxObject, state string) (object, entry bool, err error) {
+	res, err := tx.Exec(`UPDATE outbox_objects SET state = ? WHERE seq = ? AND uid = ? AND state = ?`, ObjectDone, o.Seq, o.UID, ObjectRefused)
+	if err != nil {
+		return false, false, err
+	}
+	objs, _ := res.RowsAffected()
+	res, err = tx.Exec(`UPDATE outbox SET state = ?, sent_at = ? WHERE seq = ? AND state IN (?,?)
+ AND NOT EXISTS (SELECT 1 FROM outbox_objects oo WHERE oo.seq = outbox.seq AND oo.state = ?)`,
+		state, Now(), o.Seq, OutboxRejected, OutboxPartial, ObjectRefused)
+	if err != nil {
+		return false, false, err
+	}
+	n, _ := res.RowsAffected()
+	return objs > 0, n > 0, nil
+}
+
+// settleObject sets the state of the hub's copy after a save of uid was accepted or
+// discarded: pending while another save of it waits; superseded while one is still
+// refused, as central's version has moved on without it, or rejected when central never
+// had the object; else synced. A refusal that becomes superseded is reported to central
+// again, to say so.
+func (s *Store) settleObject(tx *sql.Tx, uid string) error {
+	waiting, err := saveWaits(tx, uid)
+	if err != nil {
+		return err
+	}
+	var refused, created bool
+	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM outbox_objects WHERE uid = ?1 AND state = ?2),
+ EXISTS (SELECT 1 FROM outbox_objects WHERE uid = ?1 AND created = 1)`, uid, ObjectRefused).Scan(&refused, &created); err != nil {
+		return err
+	}
+	state := SyncSynced
+	switch {
+	case waiting:
+		state = SyncPending
+	case refused && created:
+		state = SyncRejected
+	case refused:
+		state = SyncSuperseded
+		var was string
+		if err := tx.QueryRow(`SELECT sync_state FROM objects WHERE uid = ?`, uid).Scan(&was); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if was != state {
+			if err := s.ReportIssuesAgain(tx, uid); err != nil {
+				return err
+			}
+		}
+	}
+	return s.SetSyncState(tx, uid, state)
+}
+
+// SaveWaits reports whether a save of the object uid waits to be pushed (a note added to
+// it does not change it, and does not count).
+func (s *Store) SaveWaits(uid string) (bool, error) { return saveWaits(s.DB(), uid) }
+
+func saveWaits(q rowQuerier, uid string) (waits bool, err error) {
+	err = q.QueryRow(`SELECT EXISTS (SELECT 1 FROM outbox_objects oo JOIN outbox o ON o.seq = oo.seq
+ WHERE oo.uid = ? AND oo.state = ? AND o.state = ? AND o.kind = ?)`, uid, ObjectWaiting, OutboxPending, OutboxTracker).Scan(&waits)
+	return waits, err
+}
+
+// SavesOf reports whether the outbox knows a save of uid that acceptance changes
+// anything about, and the entries in which it is refused, oldest first.
+func (s *Store) SavesOf(uid string) (any bool, refused []int64, err error) {
+	rows, err := s.DB().Query(`SELECT seq, state, created FROM outbox_objects WHERE uid = ? ORDER BY seq`, uid)
+	err = scanRows(rows, err, func(r *sql.Rows) error {
+		var seq int64
+		var state string
+		var created bool
+		err := r.Scan(&seq, &state, &created)
+		if state == ObjectRefused {
+			refused = append(refused, seq)
+		}
+		any = any || created || state == ObjectRefused
+		return err
+	})
+	return any, refused, err
+}
+
+// RefsOf are the objects of the entry seq.
+func (s *Store) RefsOf(seq int64) ([]OutboxRef, error) {
+	var out []OutboxRef
+	rows, err := s.DB().Query(`SELECT uid, kind, created, state FROM outbox_objects WHERE seq = ?`, seq)
+	err = scanRows(rows, err, func(r *sql.Rows) error {
+		var o OutboxRef
+		err := r.Scan(&o.UID, &o.Kind, &o.Created, &o.State)
+		out = append(out, o)
+		return err
+	})
+	return out, err
 }
 
 // NeverOnCentral reports whether uid was created on this hub and central has accepted
@@ -115,22 +251,63 @@ func (s *Store) PendingAuthors() []int64 {
 	return out
 }
 
-// LatestPendingSeqFor returns the highest seq of a pending entry that contains any of uids.
-func (s *Store) LatestPendingSeqFor(q interface {
+// LatestPendingSeqFor returns the highest seq of a pending entry in which any of uids waits.
+func (s *Store) LatestPendingSeqFor(q rowQuerier, uids []string) int64 {
+	return latestPendingBefore(q, math.MaxInt64, uids)
+}
+
+// EarlierPendingSeqFor is LatestPendingSeqFor among the entries before seq.
+func (s *Store) EarlierPendingSeqFor(seq int64, uids []string) int64 {
+	return latestPendingBefore(s.DB(), seq, uids)
+}
+
+// EarlierPendingSeqsFor are all such entries in which uid waits.
+func (s *Store) EarlierPendingSeqsFor(seq int64, uid string) ([]int64, error) {
+	var seqs []int64
+	rows, err := s.DB().Query(`SELECT o.seq FROM outbox o JOIN outbox_objects oo ON oo.seq=o.seq
+ WHERE o.state=? AND o.seq<? AND oo.state=? AND oo.uid=?`, OutboxPending, seq, ObjectWaiting, uid)
+	err = scanRows(rows, err, func(r *sql.Rows) error {
+		var n int64
+		err := r.Scan(&n)
+		seqs = append(seqs, n)
+		return err
+	})
+	return seqs, err
+}
+
+// ReplaceTrackerPayload replaces what the tracker entry seq holds.
+func (s *Store) ReplaceTrackerPayload(tx *sql.Tx, seq int64, payload []byte) error {
+	ct, err := s.Seal(fmt.Sprintf("outbox:%d", seq), payload)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE outbox SET payload_enc=? WHERE seq=?`, ct, seq)
+	return err
+}
+
+type rowQuerier interface {
 	QueryRow(string, ...any) *sql.Row
-}, uids []string) int64 {
+}
+
+func latestPendingBefore(q rowQuerier, before int64, uids []string) int64 {
 	if len(uids) == 0 {
 		return 0
 	}
 	ph := strings.TrimSuffix(strings.Repeat("?,", len(uids)), ",")
-	args := []any{OutboxPending}
+	args := []any{OutboxPending, before, ObjectWaiting}
 	for _, u := range uids {
 		args = append(args, u)
 	}
 	var seq sql.NullInt64
 	q.QueryRow(`SELECT max(o.seq) FROM outbox o JOIN outbox_objects oo ON oo.seq=o.seq
- WHERE o.state=? AND oo.uid IN (`+ph+`)`, args...).Scan(&seq)
+ WHERE o.state=? AND o.seq<? AND oo.state=? AND oo.uid IN (`+ph+`)`, args...).Scan(&seq)
 	return seq.Int64
+}
+
+// DependOn has the entry seq wait for the earlier entry on (PendingAuthors, and the push).
+func (s *Store) DependOn(seq, on int64) error {
+	_, err := s.write(`UPDATE outbox SET depends_on_seq=? WHERE seq=?`, on, seq)
+	return err
 }
 
 // HasPendingOutboxFor reports whether uid is in a pending entry other than exceptSeq.
@@ -148,13 +325,15 @@ func (s *Store) scanOutbox(rows *sql.Rows, withPayload bool) ([]*OutboxEntry, er
 		e := &OutboxEntry{}
 		var ct, errCT []byte
 		var dep sql.NullInt64
-		if err := rows.Scan(&e.Seq, &e.UserID, &ct, &e.CreatedAt, &e.State, &e.Attempts, &errCT, &dep, &e.Params, &e.Kind); err != nil {
+		if err := rows.Scan(&e.Seq, &e.UserID, &ct, &e.CreatedAt, &e.State, &e.Attempts, &errCT, &dep, &e.Params, &e.Kind, &e.UnansweredAt); err != nil {
 			return nil, err
 		}
 		e.DependsOnSeq = dep.Int64
 		if withPayload {
 			var err error
-			if e.Payload, err = s.OpenBlob(fmt.Sprintf("outbox:%d", e.Seq), ct); err != nil {
+			if e.Payload, err = s.OpenBlob(fmt.Sprintf("outbox:%d", e.Seq), ct); errors.Is(err, hubcrypto.ErrDecrypt) {
+				e.Damaged = err // this one only: the other saves go on (review O-15)
+			} else if err != nil {
 				return nil, err
 			}
 		}
@@ -168,7 +347,7 @@ func (s *Store) scanOutbox(rows *sql.Rows, withPayload bool) ([]*OutboxEntry, er
 	return out, rows.Err()
 }
 
-const outboxCols = `seq, user_id, payload_enc, created_at, state, attempts, last_error_enc, depends_on_seq, params, kind`
+const outboxCols = `seq, user_id, payload_enc, created_at, state, attempts, last_error_enc, depends_on_seq, params, kind, unanswered_at`
 
 // PendingOutbox returns pending entries in seq order, with payloads.
 func (s *Store) PendingOutbox() ([]*OutboxEntry, error) {
@@ -211,6 +390,10 @@ func (s *Store) OutboxState(seq int64) string {
 }
 
 func (s *Store) FinishOutbox(seq int64, state, lastError string) error {
+	return s.Tx(context.Background(), func(tx *sql.Tx) error { return s.finishOutbox(tx, seq, state, lastError) })
+}
+
+func (s *Store) finishOutbox(tx *sql.Tx, seq int64, state, lastError string) error {
 	var ct []byte
 	if lastError != "" {
 		var err error
@@ -218,32 +401,78 @@ func (s *Store) FinishOutbox(seq int64, state, lastError string) error {
 			return err
 		}
 	}
-	_, err := s.write(`UPDATE outbox SET state=?, attempts=attempts+1, last_error_enc=?, sent_at=iif(?=?, ?, sent_at) WHERE seq=?`,
-		state, ct, state, OutboxSynced, Now(), seq)
+	_, err := tx.Exec(`UPDATE outbox SET state=?, attempts=attempts+1, unanswered_at='', unanswered_secs=0, last_error_enc=?,
+ sent_at=iif(?=?, ?, sent_at) WHERE seq=?`, state, ct, state, OutboxSynced, Now(), seq)
 	return err
 }
 
-// NoteAttempt records a failed attempt that will be retried.
+// FinishTracker finishes a tracker entry with the state its objects give it: rejected
+// or partial while any is refused, else synced. One of its objects may have been
+// settled by an earlier push of the entry, or by a later save. The entry stays pending
+// while an object waits: an online fix can release a refused one (Requeue) while the
+// push waits for central's answer about the others.
+func (s *Store) FinishTracker(seq int64, lastError string) (state string, err error) {
+	err = s.Tx(context.Background(), func(tx *sql.Tx) error {
+		var waiting, refused, done int
+		if err := tx.QueryRow(`SELECT count(*) FILTER (WHERE state=?2), count(*) FILTER (WHERE state=?3), count(*) FILTER (WHERE state=?4)
+ FROM outbox_objects WHERE seq=?1`, seq, ObjectWaiting, ObjectRefused, ObjectDone).Scan(&waiting, &refused, &done); err != nil {
+			return err
+		}
+		switch {
+		case waiting > 0:
+			state = OutboxPending
+		case refused > 0 && done > 0:
+			state = OutboxPartial
+		case refused > 0:
+			state = OutboxRejected
+		default:
+			state = OutboxSynced
+		}
+		return s.finishOutbox(tx, seq, state, lastError)
+	})
+	return state, err
+}
+
+// NoteAttempt records an attempt that will be retried, other than one central gave no
+// answer to (NoteUnanswered).
 func (s *Store) NoteAttempt(seq int64, lastError string) error {
 	ct, err := s.Seal(fmt.Sprintf("outbox-err:%d", seq), []byte(lastError))
 	if err != nil {
 		return err
 	}
-	_, err = s.write(`UPDATE outbox SET attempts=attempts+1, last_error_enc=? WHERE seq=?`, ct, seq)
+	_, err = s.write(`UPDATE outbox SET attempts=attempts+1, unanswered_at='', unanswered_secs=0, last_error_enc=? WHERE seq=?`, ct, seq)
 	return err
 }
 
-// FailingSince records that the entry got an answer that was not an import report,
-// unless an earlier one is recorded, and returns when the first came.
-func (s *Store) FailingSince(seq int64) time.Time {
-	s.write(`UPDATE outbox SET failing_since=? WHERE seq=? AND failing_since=''`, time.Now().UTC().Format(time.RFC3339), seq)
-	var since string
-	s.DB().QueryRow(`SELECT failing_since FROM outbox WHERE seq=?`, seq).Scan(&since)
-	t, err := time.Parse(time.RFC3339, since)
+// maxUnansweredGap is the most that the time between two attempts adds to how long a save
+// has gone without central's decision: the hub was off or offline for the rest, or tried
+// other saves. An attempt comes every sync interval, 15 minutes by default.
+const maxUnansweredGap = time.Hour
+
+// NoteUnanswered records an attempt of an entry that brought no decision from
+// central: no answer, a plain 500 or one that is no import report. It returns how long
+// this has gone on while central answered other requests: the time since the attempt
+// before, up to maxUnansweredGap, is added when others is true, so that an outage adds
+// nothing. An answer starts it again (NoteAttempt, FinishOutbox).
+func (s *Store) NoteUnanswered(seq int64, lastError string, others bool) (time.Duration, error) {
+	ct, err := s.Seal(fmt.Sprintf("outbox-err:%d", seq), []byte(lastError))
 	if err != nil {
-		return time.Now()
+		return 0, err
 	}
-	return t
+	var secs int64
+	err = s.Tx(context.Background(), func(tx *sql.Tx) error {
+		var at string
+		if err := tx.QueryRow(`SELECT unanswered_at, unanswered_secs FROM outbox WHERE seq=?`, seq).Scan(&at, &secs); err != nil {
+			return err
+		}
+		if others && at != "" {
+			secs += int64(min(max(time.Since(ParseTime(at)), 0), maxUnansweredGap).Round(time.Second).Seconds())
+		}
+		_, err := tx.Exec(`UPDATE outbox SET attempts=attempts+1, unanswered_at=?, unanswered_secs=?, last_error_enc=? WHERE seq=?`,
+			Now(), secs, ct, seq)
+		return err
+	})
+	return time.Duration(secs) * time.Second, err
 }
 
 // CountAggregatePending: aggregate edits and completions waiting to be pushed.
@@ -282,9 +511,22 @@ func (s *Store) CountPendingUntracked() int {
 }
 
 func (s *Store) CountOutbox(state string) int {
-	var n int
-	s.DB().QueryRow(`SELECT count(*) FROM outbox WHERE state=?`, state).Scan(&n)
+	n, _ := s.CountOutboxErr(state)
 	return n
+}
+
+// CountOutboxErr is CountOutbox that tells no entries from a failed read, for deciding
+// what may be thrown away: a reset, an upgrade.
+func (s *Store) CountOutboxErr(states ...string) (int, error) {
+	total := 0
+	for _, state := range states {
+		var n int
+		if err := s.DB().QueryRow(`SELECT count(*) FROM outbox WHERE state=?`, state).Scan(&n); err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	return total, nil
 }
 
 // SetOutboxKind sets the kind of the entry seq, appended by AppendOutbox as tracker.
@@ -301,34 +543,30 @@ func (s *Store) OldestPendingOutbox() string {
 	return t.String
 }
 
-// Requeue sends refused saves again (a retry from the Facility Hub app): the refused
-// objects go back to pending, and so do the refused or partly refused outbox entries
-// holding them, or named by seq (aggregate edits). A userID other than 0 makes those
-// entries that user's, to be sent with their token. It returns the entries requeued.
-func (s *Store) Requeue(uids []string, seqs []int64, userID int64) (int, error) {
+// Requeue sends these refused objects again, from the entries that hold them (a retry
+// from the Facility Hub app), and nothing else of those entries. An aggregate edit's or
+// a note's entry goes again as a whole. A userID other than 0 makes the entries that
+// user's, to be sent with their token. It returns the entries requeued.
+func (s *Store) Requeue(saves []OutboxObject, userID int64) (int, error) {
 	var as any // NULL keeps the author
 	if userID != 0 {
 		as = userID
 	}
 	var n int
 	err := s.Tx(context.Background(), func(tx *sql.Tx) error {
-		for _, uid := range uids {
-			if _, err := tx.Exec(`UPDATE objects SET sync_state=? WHERE uid=? AND sync_state IN (?,?)`, SyncPending, uid, SyncRejected,
-				SyncSuperseded); err != nil {
-				return err
-			}
-			res, err := tx.Exec(`UPDATE outbox SET state=?, failing_since='', user_id=coalesce(?, user_id) WHERE state IN (?,?) AND seq IN (SELECT seq FROM outbox_objects WHERE uid=?)`,
-				OutboxPending, as, OutboxRejected, OutboxPartial, uid)
+		n = 0
+		for _, o := range saves {
+			res, err := tx.Exec(`UPDATE outbox_objects SET state=? WHERE seq=? AND uid=? AND state=?`, ObjectWaiting, o.Seq, o.UID, ObjectRefused)
 			if err != nil {
 				return err
 			}
-			k, _ := res.RowsAffected()
-			n += int(k)
-		}
-		for _, seq := range seqs {
-			res, err := tx.Exec(`UPDATE outbox SET state=?, failing_since='', user_id=coalesce(?, user_id) WHERE state IN (?,?) AND seq=?`,
-				OutboxPending, as, OutboxRejected, OutboxPartial, seq)
-			if err != nil {
+			if k, _ := res.RowsAffected(); k > 0 {
+				if err := s.SetSyncState(tx, o.UID, SyncPending); err != nil {
+					return err
+				}
+			}
+			if res, err = tx.Exec(`UPDATE outbox SET state=?, unanswered_at='', unanswered_secs=0, user_id=coalesce(?, user_id) WHERE state IN (?,?) AND seq=?`,
+				OutboxPending, as, OutboxRejected, OutboxPartial, o.Seq); err != nil {
 				return err
 			}
 			k, _ := res.RowsAffected()
@@ -339,31 +577,33 @@ func (s *Store) Requeue(uids []string, seqs []int64, userID int64) (int, error) 
 	return n, err
 }
 
-// DiscardOutbox marks refused and partly refused entries as discarded: those named by
-// seq (aggregate edits), and those holding any of uids once none of their objects is
-// still refused. It returns the entries marked. sent_at is when they were discarded.
-func (s *Store) DiscardOutbox(uids []string, seqs []int64) (int, error) {
+// DiscardOutbox closes these refused objects, and marks their entries as discarded once
+// nothing in them is refused any more; an aggregate edit's or a note's entry at once. It
+// returns the entries marked. sent_at is when they were discarded.
+func (s *Store) DiscardOutbox(saves []OutboxObject) (int, error) {
 	var n int
 	err := s.Tx(context.Background(), func(tx *sql.Tx) error {
-		mark := func(which string, arg any) error {
-			res, err := tx.Exec(`UPDATE outbox SET state=?, sent_at=? WHERE state IN (?,?) AND `+which+`
- AND NOT EXISTS (SELECT 1 FROM outbox_objects oo JOIN objects ob ON ob.uid = oo.uid
- WHERE oo.seq = outbox.seq AND ob.sync_state IN (?, '`+SyncSuperseded+`'))`, OutboxDiscarded, Now(), OutboxRejected, OutboxPartial, arg, SyncRejected)
+		n = 0
+		for _, o := range saves {
+			object, entry, err := closeRefused(tx, o, OutboxDiscarded)
 			if err != nil {
 				return err
 			}
-			k, _ := res.RowsAffected()
-			n += int(k)
-			return nil
-		}
-		for _, uid := range uids {
-			if err := mark(`seq IN (SELECT seq FROM outbox_objects WHERE uid=?)`, uid); err != nil {
-				return err
+			if entry {
+				n++
 			}
-		}
-		for _, seq := range seqs {
-			if err := mark(`seq=?`, seq); err != nil {
-				return err
+			if object {
+				// The oldest save of it still open stands for the one that created it, which
+				// is pruned in time (NeverOnCentral).
+				if _, err := tx.Exec(`UPDATE outbox_objects SET created = 1 WHERE uid = ?1
+ AND EXISTS (SELECT 1 FROM outbox_objects WHERE uid = ?1 AND created = 1)
+ AND seq = (SELECT min(oo.seq) FROM outbox_objects oo JOIN outbox o ON o.seq = oo.seq WHERE oo.uid = ?1 AND o.kind = ?2 AND oo.state <> ?3)`,
+					o.UID, OutboxTracker, ObjectDone); err != nil {
+					return err
+				}
+				if err := s.settleObject(tx, o.UID); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

@@ -122,7 +122,8 @@ func (s *Store) AppendAggregate(tx *sql.Tx, userID int64, payload []byte, cell, 
 			if err != nil {
 				return 0, err
 			}
-			_, err = tx.Exec(`UPDATE outbox SET payload_enc=?, created_at=? WHERE seq=?`, ct, Now(), seq)
+			// A new value was not tried yet: its day without an answer starts again.
+			_, err = tx.Exec(`UPDATE outbox SET payload_enc=?, created_at=?, unanswered_at='', unanswered_secs=0 WHERE seq=?`, ct, Now(), seq)
 			return seq, err
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -191,7 +192,12 @@ func (s *Store) OutboxPayload(seq int64) ([]byte, error) {
 	if err := s.DB().QueryRow(`SELECT payload_enc FROM outbox WHERE seq=?`, seq).Scan(&ct); err != nil {
 		return nil, err
 	}
-	return s.OpenBlob(fmt.Sprintf("outbox:%d", seq), ct)
+	return s.OpenOutboxPayload(seq, ct)
+}
+
+// OpenOutboxPayload opens the sealed payload of the entry seq.
+func (s *Store) OpenOutboxPayload(seq int64, sealed []byte) ([]byte, error) {
+	return s.OpenBlob(fmt.Sprintf("outbox:%d", seq), sealed)
 }
 
 // FinishOutboxIfUnchanged finishes an entry only if its payload is still the one
@@ -227,13 +233,11 @@ func (s *Store) FinishOutboxIfUnchanged(seq int64, state, lastError string, push
 	return finished, err
 }
 
-// EarlierPendingFor reports whether a pending entry before seq refers to uid (a cell
-// without its field, or a form): aggregate entries of one cell, and a form's
-// completion, are pushed in the order they were made even when an earlier author's
-// entries must wait.
-func (s *Store) EarlierPendingFor(seq int64, uid string) bool {
+// UserHasPendingFor reports whether an aggregate entry of the user that refers to uid
+// (a cell without its field, or a form) is pending.
+func (s *Store) UserHasPendingFor(userID int64, uid string) bool {
 	var n int
 	s.DB().QueryRow(`SELECT count(*) FROM outbox o JOIN outbox_objects b ON b.seq=o.seq
- WHERE o.state=? AND o.seq<? AND b.uid=?`, OutboxPending, seq, uid).Scan(&n)
+ WHERE o.state=? AND o.kind=? AND o.user_id=? AND b.uid=?`, OutboxPending, OutboxAggregate, userID, uid).Scan(&n)
 	return n > 0
 }

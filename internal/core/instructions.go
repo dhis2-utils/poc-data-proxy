@@ -27,6 +27,12 @@ const MetaUnsigned = "unsigned"
 // metaAccepted + kind: the issued time of the last instruction of that kind taken.
 const metaAccepted = "instruction_accepted:"
 
+// issuedAhead is how far ahead of central's clock an instruction may be dated: a
+// manager's computer a few minutes fast. One dated later is not taken until its time
+// comes: taken, it would make every other manager's later instructions look like
+// replays until then (review O-31).
+const issuedAhead = 5 * time.Minute
+
 var unsignedMu sync.Mutex // MetaUnsigned is read, changed and written
 
 // Approved reports whether this hub holds a move key, which signed instructions need.
@@ -38,7 +44,8 @@ func (h *Hub) Approved() bool {
 // Signed reports whether obj, a JSON object read from the entry kind
 // ("<namespace>/<key>"), carries a valid code for this hub, issued no earlier than the
 // last object of that kind it took (equal: the same entry read again; earlier: a
-// replay). It then records obj as taken; otherwise it lists the entry as ignored.
+// replay) and no later than now by central's clock (issuedAhead). It then records obj
+// as taken; otherwise it lists the entry as ignored.
 func (h *Hub) Signed(kind string, obj json.RawMessage) bool {
 	ok := h.signed(kind, obj)
 	h.NoteUnsigned(kind, !ok)
@@ -66,12 +73,27 @@ func (h *Hub) signed(kind string, obj json.RawMessage) bool {
 		slog.Warn("an instruction on central has no valid code for this hub: ignored", "entry", kind)
 		return false
 	}
-	if last, err := time.Parse(time.RFC3339Nano, h.Store.Meta(metaAccepted+kind)); err == nil && issued.Before(last) {
+	latest := h.centralClock().Add(issuedAhead)
+	if issued.After(latest) {
+		slog.Warn("an instruction on central is dated ahead of central's clock: ignored until then", "entry", kind, "issued", s.Issued)
+		return false
+	}
+	// A last one dated ahead of central's clock was taken by a release that did not
+	// check: it bounds nothing, or it would block correct instructions until its time.
+	if last, err := time.Parse(time.RFC3339Nano, h.Store.Meta(metaAccepted+kind)); err == nil && issued.Before(last) && !last.After(latest) {
 		slog.Warn("an instruction on central is older than the last one taken: ignored", "entry", kind, "issued", s.Issued)
 		return false
 	}
 	h.Store.SetMeta(metaAccepted+kind, s.Issued)
 	return true
+}
+
+// centralClock is the time on central's clock, by the Date of its latest answer, which
+// is the read of the instruction itself; the hub's own clock until central gave one.
+func (h *Hub) centralClock() time.Time {
+	h.seen.mu.Lock()
+	defer h.seen.mu.Unlock()
+	return time.Now().Add(-h.seen.ahead)
 }
 
 // NoteUnsigned lists kind as ignored, or no longer. Only an approved hub lists

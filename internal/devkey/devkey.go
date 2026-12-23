@@ -171,7 +171,7 @@ func ReadFile(path string) ([]byte, error) {
 
 // Files are the secrets in the data folder the hub needs before anyone logs in: they
 // are sealed with the device key where the hub has one.
-var Files = []string{"tls.key", "ca.key", "setup-token", "setup-wifi", "network.json"}
+var Files = []string{"tls.key", "ca.key", "setup-token", "setup-wifi", "facility-wifi", "network.json"}
 
 // OpenDevice opens the machine's TPM (replaced in tests).
 var OpenDevice = Open

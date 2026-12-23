@@ -7,6 +7,8 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"slices"
+	"time"
 
 	"github.com/dhis2/facility-hub/internal/hubcrypto"
 )
@@ -26,6 +28,20 @@ type RawOutbox struct {
 	Params       string      `json:"params,omitempty"`
 	Kind         string      `json:"kind"`
 	Objects      []OutboxRef `json:"objects"`
+	// Issues are the refusals of its refused objects: without them no list of the
+	// restored hub would show what is not sent (review O-04).
+	Issues []RawIssue `json:"issues,omitempty"`
+}
+
+// RawIssue is an issue as stored, its reason still sealed with the data key (bound to
+// its ID, which it keeps: central knows it by that).
+type RawIssue struct {
+	ID        int64  `json:"id"`
+	ObjectUID string `json:"objectUid"`
+	Kind      string `json:"kind"`
+	UserID    int64  `json:"userId"`
+	ErrorEnc  []byte `json:"errorEnc"`
+	CreatedAt string `json:"createdAt"`
 }
 
 // PendingRaw returns the pending outbox entries as stored, in seq order.
@@ -43,11 +59,18 @@ func (s *Store) PendingRaw() ([]*RawOutbox, error) {
 		return nil, err
 	}
 	for _, e := range out {
-		rows, err := s.DB().Query(`SELECT uid, kind, created FROM outbox_objects WHERE seq = ?`, e.Seq)
-		if err := scanRows(rows, err, func(r *sql.Rows) error {
-			var o OutboxRef
-			err := r.Scan(&o.UID, &o.Kind, &o.Created)
-			e.Objects = append(e.Objects, o)
+		if e.Objects, err = s.RefsOf(e.Seq); err != nil {
+			return nil, err
+		}
+		if !slices.ContainsFunc(e.Objects, func(o OutboxRef) bool { return o.State == ObjectRefused }) {
+			continue
+		}
+		rows, err := s.DB().Query(`SELECT i.id, i.object_uid, i.kind, i.user_id, i.error_enc, i.created_at FROM issues i
+ JOIN outbox_objects oo ON oo.seq = i.outbox_seq AND oo.uid = i.object_uid WHERE i.outbox_seq = ? AND oo.state = ? ORDER BY i.id`, e.Seq, ObjectRefused)
+		if err = scanRows(rows, err, func(r *sql.Rows) error {
+			var i RawIssue
+			err := r.Scan(&i.ID, &i.ObjectUID, &i.Kind, &i.UserID, &i.ErrorEnc, &i.CreatedAt)
+			e.Issues = append(e.Issues, i)
 			return err
 		}); err != nil {
 			return nil, err
@@ -58,8 +81,10 @@ func (s *Store) PendingRaw() ([]*RawOutbox, error) {
 
 // RestoreOutbox puts back entries copied to the stick, as pending. One the store
 // already holds (the snapshot had it) takes the stick's version when that is newer: a
-// coalesced aggregate edit rewrites its entry in place.
-func (s *Store) RestoreOutbox(entries []*RawOutbox) (int, error) {
+// coalesced aggregate edit rewrites its entry in place. objects are the hub's copies the
+// entries make, stored in the same transaction (core.RestoreSaves); not when no entry is
+// new, since the hub may have changed them after a restore that was cut short at its end.
+func (s *Store) RestoreOutbox(entries []*RawOutbox, objects []*Object) (int, error) {
 	n := 0
 	err := s.Tx(context.Background(), func(tx *sql.Tx) error {
 		for _, e := range entries {
@@ -80,9 +105,23 @@ func (s *Store) RestoreOutbox(entries []*RawOutbox) (int, error) {
 			}
 			n++
 			for _, o := range e.Objects {
-				if _, err := tx.Exec(`INSERT OR IGNORE INTO outbox_objects(seq, uid, kind, created) VALUES(?,?,?,?)`, e.Seq, o.UID, o.Kind, o.Created); err != nil {
+				if _, err := tx.Exec(`INSERT OR IGNORE INTO outbox_objects(seq, uid, kind, created, state) VALUES(?,?,?,?,?)`, e.Seq, o.UID, o.Kind, o.Created, o.State); err != nil {
 					return err
 				}
+			}
+			for _, i := range e.Issues { // reported again, under the number central has it by
+				if _, err := tx.Exec(`INSERT OR IGNORE INTO issues(id, outbox_seq, object_uid, kind, user_id, error_enc, created_at) VALUES(?,?,?,?,?,?,?)`,
+					i.ID, e.Seq, i.ObjectUID, i.Kind, i.UserID, i.ErrorEnc, i.CreatedAt); err != nil {
+					return err
+				}
+			}
+		}
+		if n == 0 {
+			return nil
+		}
+		for _, o := range objects {
+			if err := s.PutObject(tx, o); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -92,7 +131,8 @@ func (s *Store) RestoreOutbox(entries []*RawOutbox) (int, error) {
 
 // CopyKeysTo writes a consistent copy of the key file (key slots, identity, settings)
 // to dst. Slots bound to the device key are replaced by their copies with the password
-// alone, so the copy restores onto new hardware (internal/devkey).
+// alone, so the copy restores onto new hardware (internal/devkey). A slot the key file no
+// longer has stays away: pruning left its copy behind in earlier releases.
 func (s *Store) CopyKeysTo(dst string) error {
 	os.Remove(dst)
 	if _, err := s.Keys.Exec(`VACUUM INTO ?`, dst); err != nil {
@@ -122,7 +162,7 @@ func (s *Store) CopyKeysTo(dst string) error {
 	}
 	defer db.Close()
 	for _, sl := range slots {
-		if _, err := db.Exec(`UPDATE key_slots SET wrapped_dk = ? WHERE id = ?`, sl.b, sl.id); err != nil {
+		if _, err := db.Exec(`UPDATE key_slots SET wrapped_dk = ? WHERE id = ? AND length(wrapped_dk) > 0`, sl.b, sl.id); err != nil {
 			return err
 		}
 	}
@@ -256,7 +296,15 @@ func (s *Store) ImportState(b []byte) error {
 				return err
 			}
 		}
-		return nil
+		// The old disk's issues stay on central under this hub's ID and their numbers
+		// (docs/RECOVERY.md). The new file would start at 1 again and write over them, so
+		// it goes on from the time in seconds: higher than any count, and than the start
+		// of an earlier restore (review O-16).
+		if _, err := tx.Exec(`DELETE FROM sqlite_sequence WHERE name = 'issues'`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO sqlite_sequence(name, seq) SELECT 'issues', max(?, coalesce((SELECT max(id) FROM issues), 0))`, time.Now().Unix())
+		return err
 	})
 }
 

@@ -257,11 +257,14 @@ func (c *client) doType(ctx context.Context, method, path string, body, out any,
 		return err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	b, rerr := io.ReadAll(resp.Body)
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("%s %s: %d %.300s", method, path, resp.StatusCode, b)
 	}
 	if out != nil {
+		if rerr != nil { // cut off half-way
+			return fmt.Errorf("%s %s: %w", method, path, rerr)
+		}
 		return json.Unmarshal(b, out)
 	}
 	return nil

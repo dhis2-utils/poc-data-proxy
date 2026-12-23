@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"time"
 
 	"github.com/dhis2/facility-hub/internal/core"
 	"github.com/dhis2/facility-hub/internal/refusal"
@@ -27,19 +26,20 @@ func (w *Worker) pushNote(ctx context.Context, e *store.OutboxEntry) (pushResult
 	h := w.H
 	var p core.NotePayload
 	if err := json.Unmarshal(e.Payload, &p); err != nil || p.UID == "" {
-		return pushResult{}, h.Store.FinishOutbox(e.Seq, store.OutboxRejected, fmt.Sprintf("corrupt payload: %v", err))
+		return pushResult{}, w.refuseDamaged(e, errUnreadable)
 	}
-	refuse := func(code, message string) (pushResult, error) {
+	// An error keeps the entry pending, as in reject.
+	refuse := func(code, message string) error {
 		why := refusal.Refused(code, message)
 		why.Note = p.Note
 		if err := h.Refusals.RefuseEdit(e.Seq, p.UID, store.OutboxNote, e.UserID, why); err != nil {
-			slog.Error("add issue", "err", err)
+			return fmt.Errorf("recording a refusal: %w", err)
 		}
 		slog.Warn("note refused", "seq", e.Seq, "record", p.UID, "code", code)
-		return pushResult{}, h.Store.FinishOutbox(e.Seq, store.OutboxRejected, message)
+		return h.Store.FinishOutbox(e.Seq, store.OutboxRejected, message)
 	}
 	if w.authorGone(e.UserID) {
-		return refuse(tracker.NoLoginCode, tracker.NoLoginMessage)
+		return pushResult{}, refuse(tracker.NoLoginCode, tracker.NoLoginMessage)
 	}
 	auth, err := h.UpstreamAuth(e.UserID)
 	if err != nil {
@@ -51,35 +51,25 @@ func (w *Worker) pushNote(ctx context.Context, e *store.OutboxEntry) (pushResult
 	path := "/api/tracker/" + p.Collection + "/" + url.PathEscape(p.UID) + "/note"
 	resp, err := h.Central.Do(ctx, "POST", path, body, auth, http.Header{"Content-Type": {"application/json"}})
 	if err != nil {
-		h.Store.NoteAttempt(e.Seq, err.Error())
-		return pushResult{stop: true}, err
+		return w.noAnswer(ctx, e, err.Error(), err, func() error { return refuse(tracker.NoAnswerCode, tracker.NoAnswerMessage) })
 	}
 	w.pushAnswered = true
-	rb, _ := io.ReadAll(resp.Body)
+	rb, rerr := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if res, done, err := w.noAnswerYet(ctx, e, resp.StatusCode, rb, rerr, refuse); done {
+		return res, err
+	}
 	var msg struct {
 		Message   string `json:"message"`
 		ErrorCode string `json:"errorCode"`
 	}
 	json.Unmarshal(rb, &msg)
-	switch {
-	case resp.StatusCode/100 == 2, resp.StatusCode == http.StatusBadRequest && msg.ErrorCode == "E1003":
-		return pushResult{}, h.Store.FinishOutbox(e.Seq, store.OutboxSynced, "")
-	case resp.StatusCode == http.StatusUnauthorized:
-		h.Store.SetNeedsLogin(e.UserID, true)
-		h.Store.NoteAttempt(e.Seq, "401 from central: needs online login")
-		return pushResult{userBlocked: true}, nil
-	case resp.StatusCode == http.StatusInternalServerError:
-		if time.Since(h.Store.FailingSince(e.Seq)) < failingRefusedAfter {
-			h.Store.NoteAttempt(e.Seq, "central returned 500")
-			return pushResult{}, nil
-		}
-	case resp.StatusCode >= 500 || onTheWay(resp.StatusCode):
-		h.Store.NoteAttempt(e.Seq, fmt.Sprintf("central returned %d", resp.StatusCode))
-		return pushResult{stop: true}, nil
+	if (resp.StatusCode/100 == 2 && ofDHIS2(resp.StatusCode, rb)) ||
+		(resp.StatusCode == http.StatusBadRequest && msg.ErrorCode == "E1003") {
+		return pushResult{answered: true}, h.Store.FinishOutbox(e.Seq, store.OutboxSynced, "")
 	}
 	if msg.Message == "" {
 		msg.Message = fmt.Sprintf("central returned %d", resp.StatusCode)
 	}
-	return refuse(msg.ErrorCode, msg.Message)
+	return pushResult{answered: true}, refuse(msg.ErrorCode, msg.Message)
 }

@@ -36,16 +36,36 @@ func keygen(args []string) error {
 // release writes a release into a folder, for uploading as the assets of the GitHub
 // release v<version>: the binaries, the Pi image if given, and the signed manifest.
 //
-//	hub release -key release.key -dir out -version 0.3.0 [-image dhis2-hub-0.3.0-arm64.img.xz] linux/arm64=bin/hub-arm64 ...
+// With -trusted, the release keys built into the binaries (upgrade.ReleaseKey), it signs
+// only with the first of them. Any other key would make a release that installed hubs
+// refuse, or that refuses the next one (docs/OPERATIONS.md, "Signing releases").
+//
+//	hub release -key release.key -trusted "$(cat release.pub)" -dir out -version 0.3.0 [-image dhis2-hub-0.3.0-arm64.img.xz] linux/arm64=bin/hub-arm64 ...
 func release(args []string) error {
 	fs := flag.NewFlagSet("release", flag.ExitOnError)
 	keyPath := fs.String("key", "release.key", "private key from keygen")
+	trusted := fs.String("trusted", "", "the release keys built into the binaries, comma separated: the first must be -key's")
 	dir := fs.String("dir", "release", "output folder (the release's assets)")
 	ver := fs.String("version", "", "release version")
 	image := fs.String("image", "", "the Pi image to publish with the release")
 	fs.Parse(args)
 	if *ver == "" || fs.NArg() == 0 {
 		return fmt.Errorf("need -version and at least one os/arch=binary")
+	}
+	kb, err := os.ReadFile(*keyPath)
+	if err != nil {
+		return err
+	}
+	priv, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(kb)))
+	if err != nil || len(priv) != ed25519.PrivateKeySize {
+		return fmt.Errorf("bad private key")
+	}
+	if *trusted != "" {
+		first, _, _ := strings.Cut(*trusted, ",")
+		test := []byte("does this key sign for the first trusted one?")
+		if !upgrade.Verify(first, test, []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(priv, test)))) {
+			return fmt.Errorf("the signing key is not the release key the binaries trust (the first, %s)", first)
+		}
 	}
 	m := upgrade.Manifest{Version: *ver, Files: map[string]string{}, SHA256: map[string]string{}}
 	if err := os.MkdirAll(*dir, 0o755); err != nil {
@@ -78,15 +98,7 @@ func release(args []string) error {
 	if err := os.WriteFile(filepath.Join(*dir, "release.json"), raw, 0o644); err != nil {
 		return err
 	}
-	kb, err := os.ReadFile(*keyPath)
-	if err != nil {
-		return err
-	}
-	priv, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(kb)))
-	if err != nil || len(priv) != ed25519.PrivateKeySize {
-		return fmt.Errorf("bad private key")
-	}
-	sig := ed25519.Sign(ed25519.PrivateKey(priv), raw)
+	sig := ed25519.Sign(priv, raw)
 	return os.WriteFile(filepath.Join(*dir, "release.json.sig"), []byte(base64.StdEncoding.EncodeToString(sig)+"\n"), 0o644)
 }
 

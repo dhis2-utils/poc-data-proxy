@@ -2,7 +2,9 @@
  * @jest-environment node
  */
 import {
+    cleanRegistry,
     revokeTokens,
+    revokeUnfinished,
     replacedBy,
     retiredEntry,
     revokedEntry,
@@ -103,6 +105,8 @@ describe('revokeTokens', () => {
             deleted: 2,
             failed: ['tok2'],
             account: 'none',
+            unsigned: false,
+            finished: true,
         })
         expect([...api.apiTokens]).toEqual([])
         expect(api.entry('facility-hub-registry', 'hub-a')).toEqual({
@@ -112,6 +116,7 @@ describe('revokeTokens', () => {
             tokens: ['tok1', 'tok2', 'tok3'],
             revokedBy: 'manager',
             revokedAt: at,
+            revokeFinishedAt: at,
         })
     })
 
@@ -126,6 +131,8 @@ describe('revokeTokens', () => {
             deleted: 0,
             failed: [],
             account: 'none',
+            unsigned: false,
+            finished: true,
         })
         expect(api.entry('facility-hub-registry', 'hub-a')?.status).toBe(
             'revoked'
@@ -170,12 +177,12 @@ describe('undoReplacement', () => {
         return api
     }
 
-    it('writes the replacing hub first, then the old one', async () => {
+    it('makes the old hub active first, then retires the replacing one', async () => {
         const api = setup()
         await undoReplacement(api, 'hub-old', { by: 'manager', at })
         expect(api.log.filter((l) => l.startsWith('PUT'))).toEqual([
-            'PUT /dataStore/facility-hub-registry/hub-new',
             'PUT /dataStore/facility-hub-registry/hub-old',
+            'PUT /dataStore/facility-hub-registry/hub-new',
         ])
         expect(api.entry('facility-hub-registry', 'hub-new')).toMatchObject({
             status: 'retired',
@@ -189,16 +196,27 @@ describe('undoReplacement', () => {
         })
     })
 
-    it('leaves the old hub retired when the replacing hub could not be retired', async () => {
-        const api = setup()
-        api.failNext['PUT /dataStore/facility-hub-registry/hub-new'] = 403
-        await expect(
-            undoReplacement(api, 'hub-old', { by: 'manager', at })
-        ).rejects.toThrow()
-        expect(api.entry('facility-hub-registry', 'hub-old')?.status).toBe(
-            'retired'
-        )
-    })
+    // Cut between the two writes, a facility must not be left without an active hub
+    // (review O-30).
+    it.each(['hub-old', 'hub-new'])(
+        'keeps an active hub when the write of %s is cut, and can be done again',
+        async (id) => {
+            const api = setup()
+            const status = (hub: string) =>
+                api.entry('facility-hub-registry', hub)?.status
+            api.cutNext.add(`PUT /dataStore/facility-hub-registry/${id}`)
+            await expect(
+                undoReplacement(api, 'hub-old', { by: 'manager', at })
+            ).rejects.toThrow('Failed to fetch')
+            expect([status('hub-old'), status('hub-new')]).toContain('active')
+            await undoReplacement(api, 'hub-old', { by: 'manager', at })
+            expect(status('hub-old')).toBe('active')
+            expect(status('hub-new')).toBe('retired')
+            expect(
+                api.entry('facility-hub-registry', 'hub-old')?.undone
+            ).toEqual({ by: 'manager', at, retiredBy: 'hub-new' })
+        }
+    )
 
     it('refuses when the replacing hub is no longer active', async () => {
         const api = setup('revoked')
@@ -269,5 +287,105 @@ describe('revokeTokens of an approved hub', () => {
         const r = await revokeTokens(api, 'hub-a', { by: 'manager', at })
         expect(r.account).toBe('password')
         expect(api.users['HubUser0001'].password).not.toBe('p')
+    })
+
+    // Unsigned, the hub ignores it: nothing may look revoked (review O-29).
+    it('revokes nothing when the key cannot be read', async () => {
+        const api = approved()
+        api.failNext['GET /dataStore/facility-hub-keys/hub-a'] = 503
+        await expect(
+            revokeTokens(api, 'hub-a', { by: 'manager', at })
+        ).rejects.toThrow(/Nothing was revoked/)
+        expect(api.entry('facility-hub-registry', 'hub-a')?.status).toBe(
+            'active'
+        )
+        expect(api.users['HubUser0001'].disabled).toBe(false)
+    })
+
+    it('says when central holds no key for it', async () => {
+        const api = approved()
+        delete api.store['facility-hub-keys']['hub-a']
+        const r = await revokeTokens(api, 'hub-a', { by: 'manager', at })
+        expect(r).toMatchObject({ unsigned: true, account: 'disabled' })
+    })
+
+    it('is finished by a second run when the first was cut short', async () => {
+        const api = approved()
+        const entry = () => api.entry('facility-hub-registry', 'hub-a')!
+        entry().tokens = ['t1', 't2']
+        api.apiTokens.add('t1').add('t2')
+        api.cutNext.add('DELETE /apiToken/t2')
+        await expect(
+            revokeTokens(api, 'hub-a', { by: 'first', at })
+        ).rejects.toThrow('Failed to fetch')
+        expect(entry().status).toBe('revoked')
+        expect(revokeUnfinished(entry())).toBe(true)
+
+        const later = '2026-10-21T12:00:00.000Z'
+        const r = await revokeTokens(api, 'hub-a', { by: 'second', at: later })
+        expect(r.finished).toBe(true)
+        expect([...api.apiTokens]).toEqual([])
+        expect(api.users['HubUser0001'].disabled).toBe(true)
+        expect(entry()).toMatchObject({ revokedBy: 'first', revokedAt: at })
+        expect(revokeUnfinished(entry())).toBe(false)
+    })
+
+    it.each([
+        ['a token fails for another reason', 'DELETE /apiToken/t1'],
+        ['its user cannot be looked up', 'GET /users'],
+    ])('is not finished when %s', async (_name, request) => {
+        const api = approved()
+        api.entry('facility-hub-registry', 'hub-a')!.tokens = ['t1']
+        api.failNext[request] = 500
+        const r = await revokeTokens(api, 'hub-a', { by: 'manager', at })
+        expect(r.finished).toBe(false)
+        expect(
+            revokeUnfinished(api.entry('facility-hub-registry', 'hub-a')!)
+        ).toBe(true)
+    })
+
+    // Hub owners write the registry: a key may be a colleague's username, and the
+    // hubId in an entry another hub's (review O-39).
+    it('leaves a user alone whose name is not a hub ID', async () => {
+        const api = new FakeApi()
+        api.addUser('District001', { username: 'district_officer' })
+        api.store['facility-hub-registry'] = {
+            district_officer: { facility: 'F1', status: 'active' },
+        }
+        const r = await revokeTokens(api, 'district_officer', { by: 'm', at })
+        expect(r.account).toBe('none')
+        expect(api.users.District001.disabled).toBe(false)
+    })
+
+    it('signs for the hub of the entry, whatever hubId the entry names', async () => {
+        const api = approved()
+        api.entry('facility-hub-registry', 'hub-a')!.hubId = 'hub-x'
+        await revokeTokens(api, 'hub-a', { by: 'manager', at })
+        const s = api.entry('facility-hub-registry', 'hub-a')!.signedStatus as {
+            codes: Record<string, string>
+        }
+        expect(Object.keys(s.codes)).toEqual(['hub-a'])
+    })
+})
+
+describe('cleanRegistry', () => {
+    it('leaves out fields of another type, and keeps the rest', () => {
+        expect(
+            cleanRegistry({
+                hubId: 'hub-a',
+                facilityName: 5,
+                facility: { id: 'F1' },
+                tokens: 'tok1',
+                replaces: ['hub-b'],
+                undone: { by: 'x' },
+                accountRequested: true,
+            })
+        ).toEqual({
+            hubId: 'hub-a',
+            replaces: ['hub-b'],
+            accountRequested: true,
+        })
+        expect(cleanRegistry(null)).toEqual({})
+        expect(cleanRegistry('text')).toEqual({})
     })
 })

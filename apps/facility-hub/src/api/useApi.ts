@@ -12,47 +12,57 @@ const sessionExpired = () =>
     )
 
 /** Central's API at baseUrl, with the browser's session. */
-export const apiFor = (baseUrl: string): Api => ({
-    // The Api interface's shape, shared with the approval code and its tests.
-    // eslint-disable-next-line max-params
-    async request(method, path, body, contentType = 'application/json') {
-        const res = await fetch(`${baseUrl}/api${path}`, {
-            method,
-            credentials: 'include',
-            headers: {
-                Accept: 'application/json',
-                'X-Requested-With': 'XMLHttpRequest',
-                ...(body !== undefined && {
-                    'Content-Type': contentType,
-                }),
-            },
-            body: body !== undefined ? JSON.stringify(body) : undefined,
-        })
-        const html = (res.headers.get('Content-Type') ?? '').includes(
-            'text/html'
-        )
-        if (
-            res.status === 401 ||
-            (res.ok && (html || (res.redirected && /login/i.test(res.url))))
-        ) {
-            throw sessionExpired()
-        }
-        const text = await res.text()
-        let json: unknown = undefined
-        try {
-            json = text ? JSON.parse(text) : undefined
-        } catch {
-            json = undefined
-        }
-        if (!res.ok) {
-            const message =
-                (json as { message?: string } | undefined)?.message ??
-                res.statusText
-            throw new ApiError(res.status, `${res.status} ${message}`)
-        }
-        return json
-    },
-})
+export const apiFor = (baseUrl: string): Api => {
+    // How far central's clock is ahead of this computer's, by the Date of its latest
+    // answer: hubs refuse an instruction dated ahead of central's clock (review O-31).
+    let ahead = 0
+    return {
+        now: () => new Date(Date.now() + ahead),
+        // The Api interface's shape, shared with the approval code and its tests.
+        // eslint-disable-next-line max-params
+        async request(method, path, body, contentType = 'application/json') {
+            const res = await fetch(`${baseUrl}/api${path}`, {
+                method,
+                credentials: 'include',
+                headers: {
+                    Accept: 'application/json',
+                    'X-Requested-With': 'XMLHttpRequest',
+                    ...(body !== undefined && {
+                        'Content-Type': contentType,
+                    }),
+                },
+                body: body !== undefined ? JSON.stringify(body) : undefined,
+            })
+            const date = Date.parse(res.headers.get('Date') ?? '')
+            if (!Number.isNaN(date)) {
+                ahead = date - Date.now()
+            }
+            const html = (res.headers.get('Content-Type') ?? '').includes(
+                'text/html'
+            )
+            if (
+                res.status === 401 ||
+                (res.ok && (html || (res.redirected && /login/i.test(res.url))))
+            ) {
+                throw sessionExpired()
+            }
+            const text = await res.text()
+            let json: unknown = undefined
+            try {
+                json = text ? JSON.parse(text) : undefined
+            } catch {
+                json = undefined
+            }
+            if (!res.ok) {
+                const message =
+                    (json as { message?: string } | undefined)?.message ??
+                    res.statusText
+                throw new ApiError(res.status, `${res.status} ${message}`)
+            }
+            return json
+        },
+    }
+}
 
 /**
  * Central's API for the user logged in to the app: fetch with their session. Used for

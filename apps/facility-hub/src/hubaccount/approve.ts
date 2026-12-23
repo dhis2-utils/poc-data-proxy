@@ -1,3 +1,4 @@
+import i18n from '@dhis2/d2-i18n'
 import { randomBytes, utf8ToBytes } from '@noble/hashes/utils.js'
 import { Api, ApiError } from './api'
 import { seal } from './box'
@@ -65,29 +66,31 @@ export const approve = async (
 ): Promise<void> => {
     const regPath = `/dataStore/facility-hub-registry/${encodeURIComponent(hubID)}`
     const entry = (await step(
-        'Reading its registry entry',
+        i18n.t('Reading its registry entry'),
         () => api.request('GET', regPath),
         onStep
     )) as Record<string, unknown>
     const pub = fromBase64(str(entry.boxKey))
     const facility = str(entry.facility)
     if (entry.accountRequested !== true || entry.account != null) {
-        throw new Error('Not waiting for an account')
+        throw new Error(i18n.t('Not waiting for an account'))
     }
     if (entry.status !== 'active') {
-        throw new Error('Not active')
+        throw new Error(i18n.t('Not active'))
     }
     if (!facility) {
-        throw new Error('No facility')
+        throw new Error(i18n.t('No facility'))
     }
     if (pub.length !== 32) {
-        throw new Error('No key to hand the account over with')
+        throw new Error(i18n.t('No key to hand the account over with'))
     }
     if (
         normalizeCode(accountCode(pub, hubID, facility)) !== normalizeCode(code)
     ) {
         throw new Error(
-            "The code is not the one for this hub's key and facility: ask the facility to read it again from the hub's page"
+            i18n.t(
+                "The code is not the one for this hub's key and facility. Ask the facility to read it again from the hub's page."
+            )
         )
     }
 
@@ -101,7 +104,7 @@ export const approve = async (
 
     const keyPath = `/dataStore/facility-hub-keys/${encodeURIComponent(hubID)}`
     await step(
-        'Removing its old move key',
+        i18n.t('Removing its old move key'),
         async () => {
             try {
                 await api.request('DELETE', keyPath)
@@ -116,19 +119,19 @@ export const approve = async (
     // A new entry is public (read and write) until its sharing is set: the key goes in
     // only after.
     await step(
-        'Making the entry for its move key',
+        i18n.t('Making the entry for its move key'),
         () => api.request('POST', keyPath, {}),
         onStep
     )
     const meta = (await step(
-        'Reading that entry',
+        i18n.t('Reading that entry'),
         () => api.request('GET', `${keyPath}/metaData`),
         onStep
     )) as {
         id: string
     }
     await step(
-        'Limiting its move key to the hub managers',
+        i18n.t('Limiting its move key to the hub managers'),
         () =>
             api.request(
                 'POST',
@@ -147,7 +150,7 @@ export const approve = async (
         onStep
     )
     await step(
-        'Keeping its move key',
+        i18n.t('Keeping its move key'),
         () => api.request('PUT', keyPath, { moveKey: toBase64(moveKey) }),
         onStep
     )
@@ -160,7 +163,7 @@ export const approve = async (
     // Read again just before writing, and change only the account: the hub writes its
     // entry too.
     const now = (await step(
-        'Reading its registry entry again',
+        i18n.t('Reading its registry entry again'),
         () => api.request('GET', regPath),
         onStep
     )) as Record<string, unknown>
@@ -170,11 +173,13 @@ export const approve = async (
         now.account != null
     ) {
         throw new Error(
-            'Its entry changed meanwhile (another approval?): ask the facility for the code again'
+            i18n.t(
+                'Its entry changed meanwhile (another approval?). Ask the facility for the code again.'
+            )
         )
     }
     await step(
-        'Handing the account over',
+        i18n.t('Handing the account over'),
         () =>
             api.request('PUT', regPath, {
                 ...now,
@@ -204,7 +209,7 @@ const account = async (
     }
 ): Promise<string> => {
     const r = (await step(
-        'Reading the hub account role',
+        i18n.t('Reading the hub account role'),
         () =>
             api.request(
                 'GET',
@@ -214,11 +219,14 @@ const account = async (
     )) as Ref
     if (r.authorities?.length) {
         throw new Error(
-            `The hub account role has authorities (${r.authorities.join(', ')}): it must have none`
+            i18n.t(
+                'The hub account role has authorities ({{- list}}). It must have none.',
+                { list: r.authorities.join(', ') }
+            )
         )
     }
     const found = (await step(
-        'Looking for its account',
+        i18n.t('Looking for its account'),
         () =>
             api.request(
                 'GET',
@@ -235,7 +243,9 @@ const account = async (
         const auths = (u.userRoles ?? []).flatMap((x) => x.authorities ?? [])
         if (u.disabled) {
             throw new Error(
-                'Its existing account is disabled: enable it first if the hub should have it back'
+                i18n.t(
+                    'Its existing account is disabled. Enable it first if the hub should have it back.'
+                )
             )
         }
         if (
@@ -244,16 +254,21 @@ const account = async (
             !facilityOnly(u.teiSearchOrganisationUnits, true)
         ) {
             throw new Error(
-                'Its existing account is not assigned to its facility only (capture, data view and search): correct it, then approve again'
+                i18n.t(
+                    'Its existing account is not assigned to its facility only (capture, data view and search). Correct it, then approve again.'
+                )
             )
         }
         if (auths.length) {
             throw new Error(
-                `Its existing account has authorities (${auths.join(', ')}): give it only the hub account role, then approve again`
+                i18n.t(
+                    'Its existing account has authorities ({{- list}}). Give it only the hub account role, then approve again.',
+                    { list: auths.join(', ') }
+                )
             )
         }
         await step(
-            'Giving its existing account a new password',
+            i18n.t('Giving its existing account a new password'),
             () =>
                 api.request(
                     'PATCH',
@@ -281,7 +296,7 @@ const account = async (
     const uid = `H${token(10)}` // a DHIS2 uid starts with a letter
     const ou = [{ id: facility }]
     await step(
-        'Creating its account',
+        i18n.t('Creating its account'),
         () =>
             api.request('POST', '/users', {
                 id: uid,
@@ -309,7 +324,7 @@ export const dismiss = async (api: Api, hubID: string): Promise<void> => {
     const regPath = `/dataStore/facility-hub-registry/${encodeURIComponent(hubID)}`
     const entry = (await api.request('GET', regPath)) as Record<string, unknown>
     if (entry.accountRequested !== true || entry.account != null) {
-        throw new Error('Not waiting for an account')
+        throw new Error(i18n.t('Not waiting for an account'))
     }
     await api.request('PUT', regPath, { ...entry, accountRequested: false })
 }

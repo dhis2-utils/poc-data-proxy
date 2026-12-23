@@ -9,19 +9,24 @@ import (
 	"github.com/dhis2/facility-hub/internal/tracker"
 )
 
-// The three answers to "what closes it" (docs/design/2026-11-04-refused-
+// The answers to "what closes it" (docs/design/2026-11-04-refused-
 // changes.md, "Refusals by who can fix them").
 const (
 	ClosedByAuthor  = "Fixed by the author"
 	ClosedOnCentral = "Fixed on central"
 	ClosedByNobody  = "Fixed by nobody"
+	// A save central gave no answer, or that the hub's disk damaged: nothing on central
+	// needs fixing (the Facility Hub app says the same, src/hubs/issues.ts).
+	ClosedByManager = "Closed by a hub manager"
 	// A refusal superseded by a later change on central (store.SyncSuperseded).
-	ClosedByManager = "Central has changed this record since; the hub shows central's version. A hub manager resends or discards this change"
+	ClosedAsSuperseded = "Central has changed this record since; the hub shows central's version. A hub manager resends or discards this change"
 )
 
 var (
 	authorCodes = codeSet("E1302 E1007 E1125 E1303 E1064 E1020 E1021 E1015 E1016 E1039")
 	nobodyCodes = codeSet("E1082 E1113 E1114 E4017")
+	// The app's manager list.
+	managerCodes = codeSet(tracker.NoAnswerCode + " " + tracker.DamagedCode)
 )
 
 func codeSet(s string) map[string]bool {
@@ -43,6 +48,11 @@ func closedBy(codes []string) string {
 	for _, c := range codes {
 		if authorCodes[c] {
 			return ClosedByAuthor
+		}
+	}
+	for _, c := range codes {
+		if managerCodes[c] {
+			return ClosedByManager
 		}
 	}
 	return ClosedOnCentral
@@ -149,7 +159,7 @@ func (u *UI) ownRefusals(userID int64) []*ownRefusal {
 		}
 		r.Closes = closedBy(r.Codes)
 		if is.Superseded {
-			r.Closes = ClosedByManager
+			r.Closes = ClosedAsSuperseded
 		}
 		if r.Closes != ClosedByAuthor || r.WaitsFor != "" {
 			r.Capture = ""

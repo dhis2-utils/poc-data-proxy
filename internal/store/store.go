@@ -232,7 +232,8 @@ CREATE INDEX agg_forms_ds ON agg_forms(data_set, fetched_at);
 	`CREATE INDEX objects_unsynced ON objects(sync_state) WHERE sync_state <> 'synced';`,
 	// 3: when an outbox entry first got an answer that was not an import report, so
 	// such an entry is refused after a day instead of retried for ever (push.go). A
-	// new column with a constant default: existing rows are not rewritten.
+	// new column with a constant default: existing rows are not rewritten. Not read any
+	// more: outages counted in it (unanswered_secs, step 10, took over).
 	`ALTER TABLE outbox ADD COLUMN failing_since TEXT NOT NULL DEFAULT '';`,
 	// 4: when central accepted an outbox entry, so sent entries leave the outbox
 	// SentOutboxKept later (PruneSentOutbox). A new column with a constant default:
@@ -262,6 +263,24 @@ CREATE INDEX agg_forms_ds ON agg_forms(data_set, fetched_at);
 	// person's newer updatedAt (FINDINGS #60). A new column with a constant default:
 	// existing rows are not rewritten; an empty value keeps the old rule.
 	`ALTER TABLE te_scopes ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';`,
+	// 10: what became of each object of a save (ObjectWaiting, ObjectRefused,
+	// ObjectDone): the push, Resend and Discard went by the state of the hub's copy,
+	// which other saves change too, and so dropped waiting saves and sent old refused
+	// values again (review O-05). And when central last gave a save no answer, and for how long
+	// it has given none while it answered other requests (review O-08). New columns with constant defaults; only
+	// the rows of refused and of waiting entries are written, which are few. In a refused
+	// one, an object with no open issue is done: accepted, or fixed since. In a waiting one
+	// sent before (resent, and waiting for its author's login), an object the hub holds as
+	// synced is done, as the release before had it: sent again, it could undo a newer change.
+	`ALTER TABLE outbox_objects ADD COLUMN state TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbox ADD COLUMN unanswered_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbox ADD COLUMN unanswered_secs INTEGER NOT NULL DEFAULT 0;
+UPDATE outbox_objects SET state = iif((seq, uid) IN (SELECT outbox_seq, object_uid FROM issues)
+  AND EXISTS (SELECT 1 FROM objects ob WHERE ob.uid = outbox_objects.uid AND ob.sync_state <> 'synced'), 'refused', 'done')
+ WHERE seq IN (SELECT seq FROM outbox WHERE kind = 'tracker' AND state IN ('rejected', 'partial'));
+UPDATE outbox_objects SET state = 'done'
+ WHERE seq IN (SELECT seq FROM outbox WHERE kind = 'tracker' AND state = 'pending' AND attempts > 0)
+  AND EXISTS (SELECT 1 FROM objects ob WHERE ob.uid = outbox_objects.uid AND ob.sync_state = 'synced');`,
 }
 
 // DataPath is the data file that belongs to the key file at path.
@@ -464,11 +483,15 @@ func (s *Store) SetDK(k hubcrypto.Key) error {
 		return nil
 	}
 	path := DataPath(s.Path)
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) && s.hasSlots() && !s.NewDataFile {
+	slots, err := s.HasSlots()
+	if err != nil {
+		return fmt.Errorf("reading the key slots: %w", err)
+	}
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) && slots && !s.NewDataFile {
 		return fmt.Errorf("data file %s is missing", path)
 	}
 	db, err := openData(path, k)
-	if _, serr := os.Stat(path); err != nil && serr == nil && !s.hasSlots() {
+	if _, serr := os.Stat(path); err != nil && serr == nil && !slots {
 		// A set-up that stopped before its first key slot left a data file whose key
 		// was only in memory: nothing can open it, and set-up failed on it for ever
 		// (review R-09). It holds nothing that is not on central; start a new one.
@@ -505,10 +528,27 @@ func (s *Store) lock() {
 	}
 }
 
-func (s *Store) hasSlots() bool {
+// HasSlots reports whether any key slot can open the data file (a pruned one is empty).
+func (s *Store) HasSlots() (bool, error) {
 	var n int
-	s.Keys.QueryRow(`SELECT count(*) FROM key_slots`).Scan(&n)
-	return n > 0
+	err := s.Keys.QueryRow(`SELECT count(*) FROM key_slots WHERE length(wrapped_dk) > 0`).Scan(&n)
+	return n > 0, err
+}
+
+// SetNewDK unlocks the store with a new data key, for a set-up. Key slots an earlier
+// set-up left, cut short before the hub was active, wrap another key: with them there,
+// SetDK would keep the old data file and refuse the new key for ever (review O-21).
+func (s *Store) SetNewDK(k hubcrypto.Key) error {
+	if s.Unlocked() {
+		return nil // the same process goes on with the key and the slots it has
+	}
+	if _, err := s.Keys.Exec(`DELETE FROM key_slots`); err != nil {
+		return err
+	}
+	if err := s.checkpointKeys(); err != nil {
+		return err
+	}
+	return s.SetDK(k)
 }
 
 // vacuumKeys rebuilds the key file and checkpoints at once: in WAL mode the
@@ -614,14 +654,25 @@ func (s *Store) SetState(key string, value []byte) error {
 	return err
 }
 
-// Wipe deletes everything (reset hub, spec 6.2): the data file and the key file's
-// rows. The store is locked afterwards.
+// Wipe deletes everything (reset hub, spec 6.2): the key file's rows and the data
+// file. The store is locked afterwards. The rows go first, in one transaction: cut
+// short after them, the hub is one that is not set up, with a data file no key opens,
+// which SetDK replaces. The other way round it was active without its data, and could be
+// neither unlocked nor set up (review O-36).
 func (s *Store) Wipe() error {
 	s.lock()
-	if err := removeData(DataPath(s.Path)); err != nil {
+	tx, err := s.Keys.Begin()
+	if err != nil {
 		return err
 	}
-	if _, err := s.Keys.Exec(`DELETE FROM meta; DELETE FROM key_slots`); err != nil {
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM meta; DELETE FROM key_slots`); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if err := removeData(DataPath(s.Path)); err != nil {
 		return err
 	}
 	if _, err := s.pub.Exec(`DELETE FROM public_cache`); err != nil {

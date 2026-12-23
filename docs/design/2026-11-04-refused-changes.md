@@ -41,6 +41,7 @@ The codes are the ones the hub has met, in the tests or in the field. Their text
 |---|---|---|
 | The author, by editing again | E1302, E1007, E1125 (a value central does not accept); E1303 (compulsory value missing at completion); E1064 (unique value taken); E1020, E1021 (future enrollment or incident date); E1015, E1016, E1039 (the record already exists on central) | I8c, A1, A2, A7, C5, F4, soak M1, A4, A8 |
 | A supervisor or admin on central | E1000, E1102 (org unit or ownership); E1091, E1095, E1099, E1104 (sharing); E1010, E1013, E1069, E1029, E1041 (programme or stage not available); E1057 (option ended); E1047 (expired period); E1083 (authority); E1300, E1301, E1305, E1306 (programme rules or stage changed); `NO_LOGIN`; a plain 500 for a day; aggregate E2017, E2022, E2025, E2031, E1100 | B1, C3, A9, K2, K4, B6, B11, K1, A5, A10, B5, A3, B2, B8, H8, J6, J7 |
+| A hub manager, by Resend or Discard | `NO_ANSWER` (central gave the save no answer for a day), `DAMAGED` (the hub's disk damaged the save) | O-08, O-15 |
 | Nobody: the target is gone | E1082, E1113, E1114, E4017 (event, enrollment, person or relationship already deleted) | session A, K3, C2 |
 
 An object refused as "blocked by", or with E5000, belongs to its parent's group and closes with it.
@@ -100,6 +101,8 @@ A wrong clock on the hub moves this check too. A hub whose clock is behind lets 
 A gap read from the code, not yet tested. When the author fixes a refused parent by editing it again, the parent is accepted, but the events it blocked stay refused until someone presses Resend. Nothing requeues them (`pushEntry` sends only the new entry). Write the test first (`TestFixedParentReleasesBlocked`). Build nothing until it shows the gap.
 
 ## Silent overwrites
+
+**Corrected on 22 December 2026.** Two statements in this section do not hold in general. On DHIS2 2.43, central's change log keeps the overwritten value only where `enableChangeLog` is on for the programme and the tracked entity type. Android Capture sends only the changed values, so its late edit does not undo newer values of other fields; Capture web's does. [OPERATIONS.md](../OPERATIONS.md), "Offline edits and newer changes on central", is current.
 
 In session A, `needy2` set a weight offline at 13:59:20. Someone changed it on central at 14:00:41. At the push (14:06:43) central took the hub's older value. Nobody was told. C1 found the same in the sandbox for attributes and data values. Central's change log keeps both values, so nothing is lost from the record.
 

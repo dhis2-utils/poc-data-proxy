@@ -8,6 +8,8 @@ import {
     replacedBy,
     RevokeResult,
     revokeTokens,
+    revokeUnfinished,
+    undoneBy,
     undoReplacement,
 } from '@/hubs/registry'
 import { HubRow } from '@/hubs/useHubs'
@@ -26,11 +28,12 @@ const useStep = <T,>(run: () => Promise<T>) => {
         try {
             setResult(await run())
             setConfirming(false)
-            client.invalidateQueries(['hubs'])
         } catch (e) {
             setError((e as Error).message)
         } finally {
             setRunning(false)
+            // After a failure too: some of it may be done.
+            client.invalidateQueries(['hubs'])
         }
     }
     return { confirming, setConfirming, running, error, result, go }
@@ -67,7 +70,23 @@ const revokedText = (r: RevokeResult) => {
             "The hub's own DHIS2 user could not be disabled. Disable it in the Users app."
         ),
     }[r.account]
-    return [deleted, failed, account].filter(Boolean).join(' ')
+    const unsigned = r.unsigned
+        ? i18n.t(
+              'Central holds no move key for this hub, so the hub was not told to drop its data, which stays encrypted on its disk.'
+          )
+        : ''
+    return [deleted, failed, account, unsigned].filter(Boolean).join(' ')
+}
+
+const revokedTitle = (r: RevokeResult) => {
+    if (!r.finished) {
+        return i18n.t('Marked revoked, but not finished')
+    }
+    return r.failed.length === 0
+        ? i18n.t('Hub revoked')
+        : r.failed.length === 1
+          ? i18n.t('Hub revoked, but a token may still work')
+          : i18n.t('Hub revoked, but some tokens may still work')
 }
 
 /** "Revoke all tokens of this hub" (spec 2026-10-20, section 2), for managers. */
@@ -80,7 +99,14 @@ export const RevokeTokens = ({ hub }: { hub: HubRow }) => {
             at: new Date().toISOString(),
         })
     )
-    if (hub.registry.status === 'revoked' && !step.result) {
+    const unfinished = revokeUnfinished(hub.registry)
+    // Central answers the same for a token that is gone and one not shared with this
+    // user, which still works.
+    const sure =
+        !!step.result?.finished &&
+        !step.result.unsigned &&
+        step.result.failed.length === 0
+    if (hub.registry.status === 'revoked' && !unfinished && !step.result) {
         return null
     }
     return (
@@ -90,9 +116,13 @@ export const RevokeTokens = ({ hub }: { hub: HubRow }) => {
             </h2>
             {!step.result && (
                 <div className={styles.muted}>
-                    {i18n.t(
-                        'Deletes every token the hub lists and marks it revoked. A revoked hub that connects again stops serving data, deletes the tokens it still holds and sends nothing more.'
-                    )}
+                    {unfinished
+                        ? i18n.t(
+                              "This hub is marked revoked, but its tokens may still work. Finish to delete those it lists and disable the hub's own DHIS2 user."
+                          )
+                        : i18n.t(
+                              'Deletes every token the hub lists and marks it revoked. A revoked hub that connects again stops serving data, deletes the tokens it still holds and sends nothing more.'
+                          )}
                 </div>
             )}
             {!step.result && !step.confirming && (
@@ -102,7 +132,9 @@ export const RevokeTokens = ({ hub }: { hub: HubRow }) => {
                         onClick={() => step.setConfirming(true)}
                         disabled={!me}
                     >
-                        {i18n.t('Revoke all tokens of this hub')}
+                        {unfinished
+                            ? i18n.t('Finish revoking')
+                            : i18n.t('Revoke all tokens of this hub')}
                     </Button>
                 </ButtonStrip>
             )}
@@ -136,13 +168,31 @@ export const RevokeTokens = ({ hub }: { hub: HubRow }) => {
                 </NoticeBox>
             )}
             {step.error && (
-                <NoticeBox error title={i18n.t('Not revoked')}>
+                <NoticeBox
+                    error
+                    title={
+                        unfinished
+                            ? i18n.t('Not finished')
+                            : i18n.t('Not revoked')
+                    }
+                >
                     {step.error}
                 </NoticeBox>
             )}
             {step.result && (
-                <NoticeBox valid title={i18n.t('Hub revoked')}>
+                <NoticeBox
+                    valid={sure}
+                    warning={!sure}
+                    title={revokedTitle(step.result)}
+                >
                     <p>{revokedText(step.result)}</p>
+                    {step.result.failed.length > 0 && (
+                        <p>
+                            {i18n.t(
+                                'A token that still exists can be deleted by the user who owns it, in their DHIS2 profile, under personal access tokens.'
+                            )}
+                        </p>
+                    )}
                     <p>
                         {i18n.t(
                             "Have the hub's users change their passwords now. Tokens the hub did not list (made before this release and not yet renewed) or that could not be deleted cannot be revoked from here, and keep working against central until they expire."
@@ -155,7 +205,14 @@ export const RevokeTokens = ({ hub }: { hub: HubRow }) => {
 }
 
 /** "Undo this replacement" (spec 2026-10-20, section 3), for managers. */
-export const UndoReplacement = ({ hub }: { hub: HubRow }) => {
+export const UndoReplacement = ({
+    hub,
+    hubs,
+}: {
+    hub: HubRow
+    /** Every hub the user sees, to tell whether an undo was cut short. */
+    hubs: HubRow[]
+}) => {
     const api = useApi()
     const { me } = useMe()
     const step = useStep(() =>
@@ -164,7 +221,9 @@ export const UndoReplacement = ({ hub }: { hub: HubRow }) => {
             at: new Date().toISOString(),
         }).then(() => true)
     )
-    const by = replacedBy(hub.registry)
+    const undone = undoneBy(hub.registry)
+    const unfinished = hubs.some((h) => h.id === undone && !h.retired)
+    const by = replacedBy(hub.registry) ?? (unfinished ? undone : undefined)
     if (!by && !step.result) {
         return null
     }
@@ -173,13 +232,23 @@ export const UndoReplacement = ({ hub }: { hub: HubRow }) => {
             <h2 className={styles.subtitle}>
                 {i18n.t('A mistaken replacement')}
             </h2>
+            {!step.result && unfinished && (
+                <div className={styles.muted}>
+                    {i18n.t(
+                        'This hub is active again, but {{- id}}, the hub that replaced it, is not retired yet. Finish to retire it.',
+                        { id: by }
+                    )}
+                </div>
+            )}
             {!step.result && !step.confirming && (
                 <ButtonStrip>
                     <Button
                         onClick={() => step.setConfirming(true)}
                         disabled={!me}
                     >
-                        {i18n.t('Undo this replacement')}
+                        {unfinished
+                            ? i18n.t('Finish undoing')
+                            : i18n.t('Undo this replacement')}
                     </Button>
                 </ButtonStrip>
             )}

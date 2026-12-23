@@ -2,6 +2,7 @@ import i18n from '@dhis2/d2-i18n'
 import {
     Button,
     ButtonStrip,
+    Checkbox,
     CircularLoader,
     InputField,
     MultiSelectField,
@@ -10,14 +11,18 @@ import {
     SingleSelectField,
     SingleSelectOption,
 } from '@dhis2/ui'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import React, { useEffect, useState } from 'react'
 import styles from './Pages.module.css'
 import { useApi } from '@/api/useApi'
 import { ManagersOnly } from '@/components/hub/ManagersOnly'
 import { useCanManage } from '@/hooks/useCanManage'
 import { Named, useNamed } from '@/hooks/useNamed'
-import { shareAccountsGroup, shareAdminEntries } from '@/hubs/adminEntry'
+import {
+    shareAccountsGroup,
+    shareAdminEntries,
+    unsharedEntries,
+} from '@/hubs/adminEntry'
 import {
     aggregateForm,
     aggregateValue,
@@ -26,8 +31,11 @@ import {
     limits,
     LocalReads,
     localReadsValue,
+    mergeEdits,
     MetadataReload,
     metadataReloadValue,
+    OverwriteCount,
+    overwritesValue,
     Retention,
     retentionForm,
     retentionValue,
@@ -47,6 +55,7 @@ import { AccountsSettings, accountsValue, useAdminEntry } from '@/hubs/useHubs'
 // owners groups cannot be changed once named (accountsValue).
 export const AccountsSettingsCard = () => {
     const api = useApi()
+    const client = useQueryClient()
     const {
         value: settings,
         isLoading,
@@ -54,9 +63,10 @@ export const AccountsSettingsCard = () => {
     } = useAdminEntry<AccountsSettings>(
         'facility-hub-admin',
         'accounts',
-        async (saved, latest) => {
-            // Entries made before the managers were named.
-            if (saved.managers && !latest?.managers) {
+        async (saved) => {
+            // Entries made before the managers were named. At each save, so that one
+            // cut short is made good by the next.
+            if (saved.managers) {
                 await shareAdminEntries(api, saved.managers)
             }
             if (saved.group) {
@@ -69,6 +79,14 @@ export const AccountsSettingsCard = () => {
         }
     )
     const { superuser } = useCanManage()
+    const unshared = useQuery({
+        queryKey: ['unsharedEntries', settings?.managers],
+        enabled: superuser && !!settings?.managers,
+        queryFn: async () =>
+            (await unsharedEntries(api, settings!.managers!)).map(
+                ({ kind }) => kind
+            ),
+    })
     const choices = useQuery({
         queryKey: ['groupsAndRoles'],
         enabled: superuser,
@@ -187,11 +205,18 @@ export const AccountsSettingsCard = () => {
                     onClick={() => {
                         // Written on the entry as central has it now: a group another
                         // superuser named meanwhile stays.
-                        save.mutate((latest) =>
-                            accountsValue(
-                                { group, role, managers, owners },
-                                latest
-                            )
+                        save.mutate(
+                            (latest) =>
+                                accountsValue(
+                                    { group, role, managers, owners },
+                                    latest
+                                ),
+                            {
+                                onSettled: () =>
+                                    client.invalidateQueries([
+                                        'unsharedEntries',
+                                    ]),
+                            }
                         )
                     }}
                     loading={save.isLoading}
@@ -204,8 +229,19 @@ export const AccountsSettingsCard = () => {
                 </Button>
             </div>
             {save.error && (
-                <NoticeBox error title={i18n.t('Not saved')}>
+                <NoticeBox error title={i18n.t('Not saved, or not shared')}>
                     {(save.error as Error).message}
+                </NoticeBox>
+            )}
+            {!!unshared.data?.length && (
+                <NoticeBox
+                    warning
+                    title={i18n.t('Not yet shared with the hub managers group')}
+                >
+                    {i18n.t(
+                        'Hub managers cannot use these entries on central – {{- entries}}. Save here to share them. An entry that stays in this list can be changed by any user, so check its value and protect it first, by saving it on its own page or with sharing.',
+                        { entries: unshared.data.join(', ') }
+                    )}
                 </NoticeBox>
             )}
         </div>
@@ -370,15 +406,64 @@ const SaveBar = ({
     </>
 )
 
+type Stored = Record<string, unknown>
+
+/**
+ * The form of one setting (facility-hub-config/<key>), from its value when the page
+ * opened, and its save: what the user changed, put on the setting as central has it
+ * then (mergeEdits). After a save the form shows what was written.
+ */
+const useSetting = <T extends Stored, F>(
+    key: string,
+    stored: T | null,
+    {
+        toForm,
+        toValue,
+    }: {
+        toForm: (v: T | null) => F
+        toValue: (form: F, v: T | null) => T | null
+    }
+) => {
+    const { update } = useAdminEntry<T>('facility-hub-config', key)
+    const [base, setBase] = useState(stored)
+    const [form, setForm] = useState(() => toForm(stored))
+    const value = toValue(form, base)
+    const save = {
+        isLoading: update.isLoading,
+        isSuccess: update.isSuccess,
+        error: update.error,
+        mutate: () => {
+            if (!value) {
+                return
+            }
+            // What the page showed; as stored, if that is outside the form's limits, so
+            // that correcting it counts as a change.
+            const shown = toValue(toForm(base), base) ?? base ?? ({} as T)
+            update.mutate(
+                (latest) => (latest ? mergeEdits(shown, value, latest) : value),
+                {
+                    onSuccess: (written) => {
+                        setBase(written)
+                        setForm(toForm(written))
+                    },
+                }
+            )
+        },
+    }
+    return { form, setForm, valid: !!value, unset: !base, save }
+}
+
 const TrackerRetention = ({ stored }: { stored: Retention | null }) => {
-    const { save } = useAdminEntry<Retention>(
-        'facility-hub-config',
-        'retention'
+    const { form, setForm, valid, unset, save } = useSetting(
+        'retention',
+        stored,
+        {
+            toForm: retentionForm,
+            toValue: retentionValue,
+        }
     )
     const programs = useNamed('programs')
     const types = useNamed('trackedEntityTypes')
-    const [form, setForm] = useState(() => retentionForm(stored))
-    const value = retentionValue(form, stored)
     return (
         <div className={styles.card}>
             <h2 className={styles.subtitle}>{i18n.t('Tracker retention')}</h2>
@@ -415,22 +500,23 @@ const TrackerRetention = ({ stored }: { stored: Retention | null }) => {
                 l={limits.months}
                 initial="0"
             />
-            <SaveBar
-                valid={!!value}
-                unset={!stored}
-                save={{ ...save, mutate: () => value && save.mutate(value) }}
-            />
+            <SaveBar valid={valid} unset={unset} save={save} />
         </div>
     )
 }
 
 const LocalReadsCard = ({ stored }: { stored: LocalReads | null }) => {
-    const { save } = useAdminEntry<LocalReads>(
-        'facility-hub-config',
-        'localReads'
-    )
+    const {
+        form: chosen,
+        setForm: setChosen,
+        valid,
+        unset,
+        save,
+    } = useSetting('localReads', stored, {
+        toForm: (v) => v?.programs ?? [],
+        toValue: localReadsValue,
+    })
     const programs = useNamed('programs')
-    const [chosen, setChosen] = useState<string[]>(() => stored?.programs ?? [])
     return (
         <div className={styles.card}>
             <h2 className={styles.subtitle}>
@@ -471,20 +557,13 @@ const LocalReadsCard = ({ stored }: { stored: LocalReads | null }) => {
                     ))}
                 </MultiSelectField>
             )}
-            <SaveBar
-                valid
-                unset={!stored}
-                save={{
-                    ...save,
-                    mutate: () => save.mutate(localReadsValue(chosen, stored)),
-                }}
-            />
+            <SaveBar valid={valid} unset={unset} save={save} />
         </div>
     )
 }
 
 const MetadataReloadCard = ({ stored }: { stored: MetadataReload | null }) => {
-    const { save } = useAdminEntry<MetadataReload>(
+    const { update: save } = useAdminEntry<MetadataReload>(
         'facility-hub-config',
         'metadataReload'
     )
@@ -514,7 +593,9 @@ const MetadataReloadCard = ({ stored }: { stored: MetadataReload | null }) => {
                 <Button
                     loading={save.isLoading}
                     onClick={() =>
-                        save.mutate(metadataReloadValue(new Date(), stored))
+                        save.mutate((latest) =>
+                            metadataReloadValue(new Date(), latest)
+                        )
                     }
                 >
                     {i18n.t('Refresh metadata on all hubs')}
@@ -529,13 +610,15 @@ const AggregateRetentionCard = ({
 }: {
     stored: AggregateRetention | null
 }) => {
-    const { save } = useAdminEntry<AggregateRetention>(
-        'facility-hub-config',
-        'aggregate'
+    const { form, setForm, valid, unset, save } = useSetting(
+        'aggregate',
+        stored,
+        {
+            toForm: aggregateForm,
+            toValue: aggregateValue,
+        }
     )
     const dataSets = useNamed('dataSets')
-    const [form, setForm] = useState(() => aggregateForm(stored))
-    const value = aggregateValue(form, stored)
     return (
         <div className={styles.card}>
             <h2 className={styles.subtitle}>{i18n.t('Aggregate retention')}</h2>
@@ -561,22 +644,22 @@ const AggregateRetentionCard = ({
                 l={limits.periods}
                 initial={form.retentionPeriods}
             />
-            <SaveBar
-                valid={!!value}
-                unset={!stored}
-                save={{ ...save, mutate: () => value && save.mutate(value) }}
-            />
+            <SaveBar valid={valid} unset={unset} save={save} />
         </div>
     )
 }
 
 const TokenLifetime = ({ stored }: { stored: TokenSettings | null }) => {
-    const { save } = useAdminEntry<TokenSettings>(
-        'facility-hub-config',
-        'tokens'
-    )
-    const [days, setDays] = useState(() => tokensForm(stored))
-    const value = tokensValue(days, stored)
+    const {
+        form: days,
+        setForm: setDays,
+        valid,
+        unset,
+        save,
+    } = useSetting('tokens', stored, {
+        toForm: tokensForm,
+        toValue: tokensValue,
+    })
     return (
         <div className={styles.card}>
             <h2 className={styles.subtitle}>{i18n.t('Token lifetime')}</h2>
@@ -591,23 +674,21 @@ const TokenLifetime = ({ stored }: { stored: TokenSettings | null }) => {
                 l={limits.expiryDays}
                 onChange={setDays}
             />
-            <SaveBar
-                valid={!!value}
-                unset={!stored}
-                save={{ ...save, mutate: () => value && save.mutate(value) }}
-            />
+            <SaveBar valid={valid} unset={unset} save={save} />
         </div>
     )
 }
 
 const ReservedValues = ({ stored }: { stored: ReservedPool | null }) => {
-    const { save } = useAdminEntry<ReservedPool>(
-        'facility-hub-config',
-        'reserved'
+    const { form, setForm, valid, unset, save } = useSetting(
+        'reserved',
+        stored,
+        {
+            toForm: poolForm,
+            toValue: poolValue,
+        }
     )
     const attributes = useNamed('trackedEntityAttributes')
-    const [form, setForm] = useState(() => poolForm(stored))
-    const value = poolValue(form, stored)
     return (
         <div className={styles.card}>
             <h2 className={styles.subtitle}>{i18n.t('Reserved values')}</h2>
@@ -631,11 +712,41 @@ const ReservedValues = ({ stored }: { stored: ReservedPool | null }) => {
                 l={limits.poolRow}
                 initial={form.defaultPool}
             />
-            <SaveBar
-                valid={!!value}
-                unset={!stored}
-                save={{ ...save, mutate: () => value && save.mutate(value) }}
+            <SaveBar valid={valid} unset={unset} save={save} />
+        </div>
+    )
+}
+
+const OverwriteCountCard = ({ stored }: { stored: OverwriteCount | null }) => {
+    const {
+        form: count,
+        setForm: setCount,
+        valid,
+        unset,
+        save,
+    } = useSetting('overwrites', stored, {
+        toForm: (v) => v?.off !== true,
+        toValue: overwritesValue,
+    })
+    return (
+        <div className={styles.card}>
+            <h2 className={styles.subtitle}>
+                {i18n.t('Offline saves over newer changes')}
+            </h2>
+            <div className={styles.muted}>
+                {i18n.t(
+                    "Before sending one offline edit in ten, each hub checks whether central changed the record since, and counts the save if so. A hub's page shows the count and the latest cases, with the record and its author, but no values. Nothing is held back. Turn it off if staff names on central are a concern, or to save requests."
+                )}
+            </div>
+            <Checkbox
+                label={i18n.t(
+                    'Count offline saves that replace a newer change'
+                )}
+                name="overwrites"
+                checked={count}
+                onChange={({ checked }) => setCount(checked)}
             />
+            <SaveBar valid={valid} unset={unset} save={save} />
         </div>
     )
 }
@@ -662,28 +773,30 @@ const Settings = () => {
         'facility-hub-config',
         'metadataReload'
     )
-    if (
-        localReads.isLoading ||
-        metadataReload.isLoading ||
-        retention.isLoading ||
-        aggregate.isLoading ||
-        tokens.isLoading ||
-        reserved.isLoading
-    ) {
+    const overwrites = useAdminEntry<OverwriteCount>(
+        'facility-hub-config',
+        'overwrites'
+    )
+    const all = [
+        retention,
+        aggregate,
+        tokens,
+        reserved,
+        localReads,
+        metadataReload,
+        overwrites,
+    ]
+    if (all.some((s) => s.isLoading)) {
         return (
             <div className={styles.loading}>
                 <CircularLoader />
             </div>
         )
     }
-    const error =
-        retention.error ??
-        aggregate.error ??
-        tokens.error ??
-        reserved.error ??
-        localReads.error ??
-        metadataReload.error
-    if (error) {
+    const error = all.find((s) => s.error)?.error
+    // Read again in the background and failed: the forms stay, with what was typed. A
+    // setting never read (undefined; null is one not set) could show as its default.
+    if (error && all.some((s) => s.value === undefined)) {
         return (
             <NoticeBox error title={i18n.t('Could not read the settings')}>
                 {error.message}
@@ -692,6 +805,11 @@ const Settings = () => {
     }
     return (
         <>
+            {error && (
+                <NoticeBox warning title={i18n.t('Could not refresh')}>
+                    {error.message}
+                </NoticeBox>
+            )}
             <AccountsSettingsCard />
             <div className={styles.muted}>
                 {i18n.t(
@@ -704,6 +822,7 @@ const Settings = () => {
             <MetadataReloadCard stored={metadataReload.value ?? null} />
             <TokenLifetime stored={tokens.value ?? null} />
             <ReservedValues stored={reserved.value ?? null} />
+            <OverwriteCountCard stored={overwrites.value ?? null} />
         </>
     )
 }

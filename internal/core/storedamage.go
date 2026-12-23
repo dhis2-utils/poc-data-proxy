@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/dhis2/facility-hub/internal/hubcrypto"
 	"github.com/ncruces/go-sqlite3"
 )
 
@@ -22,7 +23,9 @@ func IsStoreDamage(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, sqlite3.CORRUPT) || errors.Is(err, sqlite3.NOTADB) {
+	// A row that no longer opens with the data key: SQLite does not notice a bad sector
+	// inside a sealed value (review O-15).
+	if errors.Is(err, sqlite3.CORRUPT) || errors.Is(err, sqlite3.NOTADB) || errors.Is(err, hubcrypto.ErrDecrypt) {
 		return true
 	}
 	// Errors that crossed a string (the sync cycle joins its programmes' errors).

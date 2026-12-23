@@ -77,7 +77,7 @@ setup_local_only: true
 	if devkey.Key() != nil {
 		r.TPM = "sealed"
 	}
-	if _, err := hubtls.Load(dir, c.HubHosts); err != nil {
+	if err := hubtls.LoadToTrust(dir, c.HubHosts); err != nil {
 		return r, err
 	}
 	return r, writeInstallINI(dir, r)

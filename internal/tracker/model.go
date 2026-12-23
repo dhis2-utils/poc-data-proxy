@@ -150,6 +150,17 @@ func Flatten(payload M) []*Item {
 	return append(out, rels...)
 }
 
+// Flat is the flat payload of items, as the hub sends and keeps saves.
+func Flat(items []*Item) M {
+	out := M{"trackedEntities": []any{}, "enrollments": []any{}, "events": []any{}, "relationships": []any{}}
+	for _, it := range items {
+		key := map[string]string{store.KindTrackedEntity: "trackedEntities", store.KindEnrollment: "enrollments",
+			store.KindEvent: "events", store.KindRelationship: "relationships"}[it.Kind]
+		out[key] = append(out[key].([]any), it.Data)
+	}
+	return out
+}
+
 func asM(v any) M { m, _ := v.(M); return m }
 
 func strip(m M) M {
@@ -224,7 +235,6 @@ func mergeList(old, incoming any, key string) []any {
 	return out
 }
 
-// DHIS2Time formats t like DHIS2 does in tracker payloads.
 // DHIS2Time formats t as DHIS2 writes times: without an offset, in t's own location
 // (pass it in central's time zone: core.Hub.CentralTime).
 func DHIS2Time(t time.Time) string { return t.Format(DHIS2Layout) }
@@ -360,7 +370,7 @@ func OutgoingReports(reps []ErrorReport, sent []string) []ErrorReport {
 // OutgoingMessage is an issue message safe to leave the hub: the error codes when
 // central sent error reports, a message the hub wrote itself, or a fixed text.
 func OutgoingMessage(msg string, reps []ErrorReport) string {
-	if msg == NoLoginMessage {
+	if msg == NoLoginMessage || msg == NoAnswerMessage || msg == DamagedMessage {
 		return msg
 	}
 	if len(reps) > 0 {
@@ -388,6 +398,12 @@ func OutgoingMessage(msg string, reps []ErrorReport) string {
 const (
 	NoLoginCode    = "NO_LOGIN"
 	NoLoginMessage = "author could not log in online for 7 days after central stopped accepting their token (disabled, deleted or token expired)"
+	// A save central never answered for a day while it answered other requests (sync,
+	// noAnswer), and one whose data the hub's disk damaged.
+	NoAnswerCode    = "NO_ANSWER"
+	NoAnswerMessage = "central gave no answer to this save for a day, while it answered other requests"
+	DamagedCode     = "DAMAGED"
+	DamagedMessage  = "the save is damaged on the hub's disk and cannot be sent"
 )
 
 var (
@@ -416,7 +432,7 @@ func NewUID() string {
 }
 
 // AssignUIDs gives every object in a nested or flat payload that has no UID a new one,
-// as central does. Capture's registration payload has no enrollment UID.
+// and every note, as central does. Capture's registration payload has no enrollment UID.
 func AssignUIDs(payload M) { AssignUIDsWith(payload, NewUID) }
 
 // AssignUIDsWith is AssignUIDs with the UIDs from next.
@@ -425,17 +441,24 @@ func AssignUIDsWith(payload M, next func() string) {
 		if Str(m, key) == "" {
 			m[key] = next()
 		}
+		for _, n := range list(m, "notes") {
+			if Str(n, "note") == "" {
+				n["note"] = next()
+			}
+		}
 	})
 }
 
 // StripHubOwned removes from every object of a client's payload the fields the hub
 // keeps itself: the deleted and stub marks, which decide what is listed, and the
-// times and authors central sets (review R-02). Each object gets now, the hub's time
+// times and authors central sets (review R-02), and the program owners, which only
+// central decides: taken from a client they could make another facility's enrollment
+// stay on the hub. Each object gets now, the hub's time
 // of the save in central's zone, as its updatedAt, as an offline save does
 // (Importer.newObj): the copy always has a time until the next pull brings central's.
 func StripHubOwned(payload M, now string) {
 	eachObject(payload, func(m M, _ string) {
-		for _, k := range []string{"deleted", "hubStub", "createdAt", "createdBy", "updatedBy"} {
+		for _, k := range []string{"deleted", "hubStub", "createdAt", "createdBy", "updatedBy", "programOwners"} {
 			delete(m, k)
 		}
 		m["updatedAt"] = now

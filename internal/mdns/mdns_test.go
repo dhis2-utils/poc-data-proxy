@@ -3,8 +3,10 @@ package mdns
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -260,4 +262,67 @@ func FuzzPackets(f *testing.F) {
 			}
 		}
 	})
+}
+
+type brokenConn struct {
+	net.PacketConn
+	reads atomic.Int64
+}
+
+func (c *brokenConn) ReadFrom([]byte) (int, net.Addr, error) {
+	c.reads.Add(1)
+	return 0, nil, errors.New("the network is unreachable")
+}
+func (c *brokenConn) Close() error { return nil }
+
+// O-38: a socket whose reads keep failing was read again with no pause, a full
+// processor core, and the name was never answered again. It is given up after a few
+// tries, and a new one is opened.
+func TestBrokenSocketIsReopened(t *testing.T) {
+	defer func(d time.Duration, f func() (net.PacketConn, error)) { retryAfter, listen = d, f }(retryAfter, listen)
+	retryAfter = 10 * time.Millisecond
+	broken := &brokenConn{}
+	good, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := 0
+	listen = func() (net.PacketConn, error) {
+		opened++
+		switch opened {
+		case 1:
+			return broken, nil
+		case 2:
+			return nil, errors.New("no network yet")
+		}
+		return good, nil
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- responder().Run(ctx) }()
+
+	c, err := net.Dial("udp4", good.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	c.Write(query("dhis2.local", typeA, true)) // waits in the good socket until it is served
+	buf := make([]byte, 512)
+	if _, err := c.Read(buf); err != nil {
+		t.Errorf("the name is not answered after the socket broke: %v", err)
+	}
+	if n := broken.reads.Load(); n > 100 {
+		t.Errorf("%d reads of a broken socket", n)
+	}
+	stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("Run does not end with its context")
+	}
 }

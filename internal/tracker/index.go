@@ -3,11 +3,9 @@ package tracker
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"math/bits"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/dhis2/facility-hub/internal/access"
@@ -138,7 +136,11 @@ func (o *Obj) ToStore() *store.Object {
 	switch o.Kind {
 	case store.KindTrackedEntity:
 		for _, a := range list(o.Data, "attributes") {
-			so.Attrs = append(so.Attrs, store.Attr{Attr: Str(a, "attribute"), Value: fmt.Sprint(a["value"])})
+			// A cleared attribute has no row, as on central: filters and the unique
+			// check took the text "<nil>" for its value.
+			if val := valueText(a["value"]); val != "" {
+				so.Attrs = append(so.Attrs, store.Attr{Attr: Str(a, "attribute"), Value: val})
+			}
 		}
 	case store.KindRelationship:
 		so.RelFrom, so.RelTo = RelRef(asM(o.Data["from"])).UID, RelRef(asM(o.Data["to"])).UID
@@ -368,7 +370,7 @@ func (v *Viewer) memo(key string, load func() []*Obj) []*Obj {
 // accessAllows checks a central-origin object against the user's current access list:
 // central decided visibility at the last pull, but access lost since (refreshed at
 // each sync and login) hides the object at once, before the next full pull removes it.
-func accessAllows(v *Viewer, o *Obj) bool {
+func (ix *Index) accessAllows(v *Viewer, o *Obj) bool {
 	switch o.Kind {
 	case store.KindTrackedEntity:
 		return o.TET == "" || v.Access.TET(o.TET).Read
@@ -376,8 +378,47 @@ func accessAllows(v *Viewer, o *Obj) bool {
 		return programReadable(v, o.Program)
 	case store.KindEvent:
 		return programReadable(v, o.Program) && v.Access.Stage(o.Stage).Read
+	case store.KindRelationship:
+		// Central shows a relationship only with read access to both ends.
+		for _, side := range []string{"from", "to"} {
+			for _, kind := range endKinds {
+				if m := asM(asM(o.Data[side])[kind]); m != nil {
+					if e := ix.endObj(kind, m); endKnown(e) && !ix.accessAllows(v, e) {
+						return false
+					}
+				}
+			}
+		}
 	}
 	return true
+}
+
+// endKinds are the kinds of object a relationship's end can be, each under its name.
+var endKinds = []string{store.KindTrackedEntity, store.KindEnrollment, store.KindEvent}
+
+// endObj is the object m at a relationship's end, with the program, stage and type that
+// decide who may read it: from m, or from the hub's own copy when m does not say (a
+// client's save, or a read with a narrow fields list).
+func (ix *Index) endObj(kind string, m M) *Obj {
+	e := &Obj{UID: Str(m, kind), Kind: kind, TE: Str(m, "trackedEntity"), Program: Str(m, "program"),
+		Stage: Str(m, "programStage"), TET: Str(m, "trackedEntityType")}
+	if !endKnown(e) {
+		if held := ix.Get(e.UID); held != nil && held.Kind == kind {
+			return held
+		}
+	}
+	return e
+}
+
+// endKnown reports whether e says what decides who may read it.
+func endKnown(e *Obj) bool {
+	switch e.Kind {
+	case store.KindTrackedEntity:
+		return e.TET != ""
+	case store.KindEnrollment:
+		return e.Program != ""
+	}
+	return e.Program != "" && e.Stage != ""
 }
 
 // programReadable: data read access to the program and, for a tracker program, to its
@@ -402,7 +443,7 @@ func (ix *Index) CanRead(v *Viewer, o *Obj) bool {
 		return false
 	}
 	if o.Origin == store.OriginCentral {
-		return accessAllows(v, o) && ix.VisibleTo(o, v.UserID)
+		return ix.accessAllows(v, o) && ix.VisibleTo(o, v.UserID)
 	}
 	if !v.SearchScope || !ix.optionsReadable(v, o) {
 		return false
@@ -455,12 +496,6 @@ func (ix *Index) optionsReadable(v *Viewer, o *Obj) bool {
 		return true // the default combination, or one of a program without a combination
 	}
 	return v.Access.MayReadOptions(opts)
-}
-
-// likePattern is a LIKE pattern for "contains s", with SQL's wildcards escaped.
-func likePattern(s string) string {
-	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-	return "%" + r.Replace(strings.ToLower(s)) + "%"
 }
 
 // Forget drops the caches after objects were removed from the store (pruning).
